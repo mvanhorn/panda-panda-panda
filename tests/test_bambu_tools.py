@@ -1120,15 +1120,8 @@ def test_clip_triangle_preserves_winding_for_all_vertex_rotations() -> None:
             assert nz > 0.0, f"Flipped winding on rotation {rot}: {a}, {b}, {c}"
 
 
-def test_viewer_http_endpoints_and_parametric_rebuild(tmp_path: Path) -> None:
-    import re
-    import shutil
-    import subprocess
-    import threading
-    import urllib.error
-    import urllib.request
-
-    # Sibling helper module beside the parametric script + keyword-only + numeric & boolean Literal choices
+def _write_viewer_param_fixture(tmp_path: Path) -> Path:
+    """Create a parametric part script + sibling helper exercising keyword-only and typed Literal params."""
     (tmp_path / "sibling_helper.py").write_text("SCALE = 1.0\n", encoding="utf-8")
     part_script = tmp_path / "param_box.py"
     part_script.write_text(
@@ -1156,6 +1149,15 @@ def test_viewer_http_endpoints_and_parametric_rebuild(tmp_path: Path) -> None:
         "    out_path.write_text('\\n'.join(lines) + '\\n', encoding='utf-8')\n",
         encoding="utf-8",
     )
+    return part_script
+
+
+def test_viewer_http_endpoints_and_parametric_rebuild(tmp_path: Path) -> None:
+    import threading
+    import urllib.error
+    import urllib.request
+
+    part_script = _write_viewer_param_fixture(tmp_path)
 
     schema = bambu_viewer.extract_parametric_schema(part_script)
     kinds = {p["name"]: p["kind"] for p in schema}
@@ -1177,23 +1179,92 @@ def test_viewer_http_endpoints_and_parametric_rebuild(tmp_path: Path) -> None:
         assert scene_data["mesh"]["triangle_count"] == 12
         assert scene_data["mesh"]["bounds_max"][0] == pytest.approx(10.0)
 
-        # Execute the real served viewer JS in Node against the live HTTP server to verify <select> onchange
-        # sends typed numeric (24) and boolean (false) Literal choices to /api/rebuild.
-        node_bin = shutil.which("node")
-        assert node_bin is not None, "node is required to exercise viewer dropdown JS handler"
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/rebuild",
+            data=json.dumps({"width": 30.0, "teeth": 24, "mirror": False}).encode("utf-8"),
+            headers={"Content-Type": "application/json", "X-PPP-Token": state["csrf_token"]},
+            method="POST",
+        )
+        rebuilt = json.loads(urllib.request.urlopen(req).read().decode("utf-8"))
+        # width 30 + 2 (teeth=24) + 4 (mirror=False) = 36 -> max_x = 18.0
+        assert rebuilt["mesh"]["bounds_max"][0] == pytest.approx(18.0)
+
+        # Missing CSRF token -> 403
+        bad_req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/rebuild",
+            data=json.dumps({"width": 36.0}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc_info:
+            urllib.request.urlopen(bad_req)
+        assert exc_info.value.code == 403
+
+        # Unknown kwarg -> 400
+        bad_kw = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/rebuild",
+            data=json.dumps({"out_path": "/tmp/evil.stl"}).encode("utf-8"),
+            headers={"Content-Type": "application/json", "X-PPP-Token": state["csrf_token"]},
+            method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc_info2:
+            urllib.request.urlopen(bad_kw)
+        assert exc_info2.value.code == 400
+    finally:
+        server.shutdown()
+        server.server_close()
+        if state.get("_tmp_dir") is not None:
+            state["_tmp_dir"].cleanup()
+
+
+def test_viewer_dropdown_js_handler_preserves_literal_types(tmp_path: Path) -> None:
+    import re
+    import shutil
+    import subprocess
+    import threading
+    import urllib.request
+
+    node_bin = shutil.which("node")
+    if node_bin is None:
+        pytest.skip("node not installed; skipping viewer JS dropdown execution check")
+    probe = subprocess.run(
+        [node_bin, "-e", "process.exit(typeof globalThis.fetch === 'function' ? 0 : 1)"],
+        capture_output=True,
+        check=False,
+    )
+    if probe.returncode != 0:
+        pytest.skip("node lacks globalThis.fetch (requires Node 18+); skipping viewer JS dropdown check")
+
+    part_script = _write_viewer_param_fixture(tmp_path)
+    state = bambu_viewer.build_viewer_state(model_path=None, script_path=part_script)
+    server = bambu_viewer.make_viewer_server(state, host="127.0.0.1", port=0)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        html_body = urllib.request.urlopen(f"http://127.0.0.1:{port}/").read().decode("utf-8")
         script_match = re.search(r"<script>(.*?)</script>", html_body, re.S)
         assert script_match is not None
         viewer_js = script_match.group(1)
         harness_js = f"""
 const BASE = "http://127.0.0.1:{port}";
 const sentPayloads = [];
+let completedRebuilds = 0;
 const realFetch = globalThis.fetch;
 globalThis.fetch = async (url, opts) => {{
   const full = url.startsWith("http") ? url : BASE + url;
-  if (opts && opts.method === "POST" && url === "/api/rebuild") {{
-    sentPayloads.push(JSON.parse(opts.body));
+  const isRebuild = Boolean(opts && opts.method === "POST" && url === "/api/rebuild");
+  if (isRebuild) sentPayloads.push(JSON.parse(opts.body));
+  const res = await realFetch(full, opts);
+  if (isRebuild) {{
+    const origJson = res.json.bind(res);
+    res.json = async () => {{
+      const data = await origJson();
+      queueMicrotask(() => {{ completedRebuilds += 1; }});
+      return data;
+    }};
   }}
-  return realFetch(full, opts);
+  return res;
 }};
 function makeEl(tag) {{
   return {{
@@ -1237,11 +1308,17 @@ globalThis.atob = (s) => Buffer.from(s, "base64").toString("binary");
 
 {viewer_js}
 
-(async () => {{
-  // Wait for init() fetch + renderParams
-  for (let i = 0; i < 40 && byId.paramsList.children.length === 0; i++) {{
-    await new Promise(r => setTimeout(r, 25));
+async function waitUntil(pred, label, timeoutMs = 10000) {{
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {{
+    if (pred()) return;
+    await new Promise(r => setTimeout(r, 20));
   }}
+  throw new Error("Timed out waiting for: " + label);
+}}
+
+(async () => {{
+  await waitUntil(() => byId.paramsList.children.length > 0, "initial renderParams");
   const selects = {{}};
   for (const wrap of byId.paramsList.children) {{
     const name = wrap.children[0].children[0].textContent;
@@ -1250,25 +1327,24 @@ globalThis.atob = (s) => Buffer.from(s, "base64").toString("binary");
   }}
   if (!selects.teeth || !selects.mirror) throw new Error("Missing Literal selects: " + Object.keys(selects));
 
-  // Change numeric Literal choice teeth: 12 -> 24
+  // Change numeric Literal choice teeth: 12 -> 24 and wait for full rebuild completion
   const opt24 = selects.teeth.children.find(o => o.textContent === "24");
   selects.teeth.value = opt24.value;
   selects.teeth.onchange();
-  for (let i = 0; i < 60 && sentPayloads.length < 1; i++) await new Promise(r => setTimeout(r, 25));
-  await new Promise(r => setTimeout(r, 150));
+  await waitUntil(() => completedRebuilds >= 1 && byId.paramStatus.textContent !== "Rebuilding...", "teeth rebuild");
+  if (byId.paramStatus.textContent) throw new Error("Teeth rebuild error: " + byId.paramStatus.textContent);
 
-  // Change boolean Literal choice mirror: true -> false
+  // Change boolean Literal choice mirror: true -> false and wait for full rebuild completion
   const optFalse = selects.mirror.children.find(o => o.textContent === "false");
   selects.mirror.value = optFalse.value;
   selects.mirror.onchange();
-  for (let i = 0; i < 60 && sentPayloads.length < 2; i++) await new Promise(r => setTimeout(r, 25));
-  await new Promise(r => setTimeout(r, 150));
+  await waitUntil(() => completedRebuilds >= 2 && byId.paramStatus.textContent !== "Rebuilding...", "mirror rebuild");
+  if (byId.paramStatus.textContent) throw new Error("Mirror rebuild error: " + byId.paramStatus.textContent);
 
-  if (byId.paramStatus.textContent) throw new Error("Rebuild error: " + byId.paramStatus.textContent);
   console.log(JSON.stringify({{ sentPayloads }}));
 }})().catch(err => {{ console.error(err); process.exit(1); }});
 """
-        proc = subprocess.run([node_bin, "-e", harness_js], capture_output=True, text=True, timeout=20, check=False)
+        proc = subprocess.run([node_bin, "-e", harness_js], capture_output=True, text=True, timeout=25, check=False)
         assert proc.returncode == 0, f"Node harness failed: {proc.stderr}\n{proc.stdout}"
         js_out = json.loads(proc.stdout.strip().splitlines()[-1])
         payloads = js_out["sentPayloads"]
@@ -1276,31 +1352,8 @@ globalThis.atob = (s) => Buffer.from(s, "base64").toString("binary");
         assert payloads[0]["teeth"] == 24 and type(payloads[0]["teeth"]) is int
         assert payloads[1]["mirror"] is False and type(payloads[1]["mirror"]) is bool
 
-        # Live server scene now reflects teeth=24 (+2mm) and mirror=False (+4mm): width 20+2+4=26 -> max_x=13.0
         updated_scene = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{port}/api/scene").read().decode("utf-8"))
         assert updated_scene["mesh"]["bounds_max"][0] == pytest.approx(13.0)
-
-        # Missing CSRF token -> 403
-        bad_req = urllib.request.Request(
-            f"http://127.0.0.1:{port}/api/rebuild",
-            data=json.dumps({"width": 36.0}).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        with pytest.raises(urllib.error.HTTPError) as exc_info:
-            urllib.request.urlopen(bad_req)
-        assert exc_info.value.code == 403
-
-        # Unknown kwarg -> 400
-        bad_kw = urllib.request.Request(
-            f"http://127.0.0.1:{port}/api/rebuild",
-            data=json.dumps({"out_path": "/tmp/evil.stl"}).encode("utf-8"),
-            headers={"Content-Type": "application/json", "X-PPP-Token": state["csrf_token"]},
-            method="POST",
-        )
-        with pytest.raises(urllib.error.HTTPError) as exc_info2:
-            urllib.request.urlopen(bad_kw)
-        assert exc_info2.value.code == 400
     finally:
         server.shutdown()
         server.server_close()
