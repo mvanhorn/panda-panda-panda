@@ -502,7 +502,7 @@ def _cluster_reduce_mesh(
     tri_slots: Sequence[int],
     target_faces: int,
 ) -> Tuple[List[Tuple[float, float, float]], List[Tuple[int, int, int]], List[int]]:
-    """Surface-preserving Rossignac-Borrel spatial vertex clustering (collapses degenerate tris without punching holes)."""
+    """Surface-preserving Rossignac-Borrel spatial vertex clustering, coarsening the grid until within target_faces."""
     if len(faces) <= target_faces or target_faces <= 0:
         return list(verts), list(faces), list(tri_slots)
 
@@ -510,47 +510,59 @@ def _cluster_reduce_mesh(
     ys = [v[1] for v in verts]
     zs = [v[2] for v in verts]
     span = max(max(xs) - min(xs), max(ys) - min(ys), max(zs) - min(zs), 1e-3)
-    # Choose voxel grid resolution proportional to sqrt(target_faces) so surface stays closed
-    grid_n = max(6, int(round(math.sqrt(max(12, target_faces) * 0.55))))
-    cell = span / float(grid_n)
     x0, y0, z0 = min(xs), min(ys), min(zs)
 
-    cell_accum: Dict[Tuple[int, int, int], List[float]] = {}
-    cell_id: Dict[Tuple[int, int, int], int] = {}
-    v_to_new: List[int] = [0] * len(verts)
-    for idx, (vx, vy, vz) in enumerate(verts):
-        key = (int((vx - x0) / cell), int((vy - y0) / cell), int((vz - z0) / cell))
-        nid = cell_id.get(key)
-        if nid is None:
-            nid = len(cell_id)
-            cell_id[key] = nid
-            cell_accum[key] = [vx, vy, vz, 1.0]
-        else:
+    def cluster_once(grid_n: int) -> Tuple[List[Tuple[float, float, float]], List[Tuple[int, int, int]], List[int]]:
+        cell = span / float(max(2, grid_n))
+        cell_accum: Dict[Tuple[int, int, int], List[float]] = {}
+        cell_id: Dict[Tuple[int, int, int], int] = {}
+        v_to_new: List[int] = [0] * len(verts)
+        for idx, (vx, vy, vz) in enumerate(verts):
+            key = (int((vx - x0) / cell), int((vy - y0) / cell), int((vz - z0) / cell))
+            nid = cell_id.get(key)
+            if nid is None:
+                nid = len(cell_id)
+                cell_id[key] = nid
+                cell_accum[key] = [vx, vy, vz, 1.0]
+            else:
+                acc = cell_accum[key]
+                acc[0] += vx
+                acc[1] += vy
+                acc[2] += vz
+                acc[3] += 1.0
+            v_to_new[idx] = nid
+
+        new_verts: List[Tuple[float, float, float]] = [(0.0, 0.0, 0.0)] * len(cell_id)
+        for key, nid in cell_id.items():
             acc = cell_accum[key]
-            acc[0] += vx
-            acc[1] += vy
-            acc[2] += vz
-            acc[3] += 1.0
-        v_to_new[idx] = nid
+            inv = 1.0 / acc[3]
+            new_verts[nid] = (acc[0] * inv, acc[1] * inv, acc[2] * inv)
 
-    new_verts: List[Tuple[float, float, float]] = [(0.0, 0.0, 0.0)] * len(cell_id)
-    for key, nid in cell_id.items():
-        acc = cell_accum[key]
-        inv = 1.0 / acc[3]
-        new_verts[nid] = (acc[0] * inv, acc[1] * inv, acc[2] * inv)
+        new_faces: List[Tuple[int, int, int]] = []
+        new_slots: List[int] = []
+        for fi, (a, b, c) in enumerate(faces):
+            na, nb, nc = v_to_new[a], v_to_new[b], v_to_new[c]
+            if na == nb or nb == nc or nc == na:
+                continue
+            new_faces.append((na, nb, nc))
+            new_slots.append(tri_slots[fi] if fi < len(tri_slots) else 1)
+        return new_verts, new_faces, new_slots
 
-    new_faces: List[Tuple[int, int, int]] = []
-    new_slots: List[int] = []
-    for fi, (a, b, c) in enumerate(faces):
-        na, nb, nc = v_to_new[a], v_to_new[b], v_to_new[c]
-        if na == nb or nb == nc or nc == na:
-            continue
-        new_faces.append((na, nb, nc))
-        new_slots.append(tri_slots[fi] if fi < len(tri_slots) else 1)
-
-    if not new_faces:
-        return list(verts), list(faces), list(tri_slots)
-    return new_verts, new_faces, new_slots
+    grid_n = max(4, int(round(math.sqrt(max(12, target_faces) * 0.55))))
+    best_v, best_f, best_s = list(verts), list(faces), list(tri_slots)
+    for _ in range(10):
+        nv, nf, ns = cluster_once(grid_n)
+        if nf:
+            best_v, best_f, best_s = nv, nf, ns
+            if len(nf) <= target_faces:
+                return best_v, best_f, best_s
+        if grid_n <= 2:
+            break
+        # Coarsen proportionally to overage ratio so we converge within a few passes
+        ratio = math.sqrt(target_faces / float(max(len(nf), target_faces + 1))) if nf else 0.7
+        next_n = max(2, min(grid_n - 1, int(round(grid_n * max(0.45, min(0.85, ratio))))))
+        grid_n = next_n
+    return best_v, best_f, best_s
 
 
 def _pack_slot_chunks(
@@ -683,7 +695,11 @@ def render_webgl_guide(
             raw_off = explicit_offsets.get(obj_name)
             if raw_off and len(raw_off) == 3:
                 move_vec = [float(raw_off[0]), float(raw_off[1]), float(raw_off[2])]
+            elif has_explicit_assembly:
+                # In explicit assembly mode, objects omitted from assembly_offsets stay stationary at [0, 0, 0]
+                move_vec = [0.0, 0.0, 0.0]
             else:
+                # Plate viewer separation mode lifts objects cleanly apart vertically for inspection
                 move_vec = [0.0, 0.0, 0.0 if oi == 0 else min(90.0, 22.0 + oi * 18.0)]
             packed_objects.append({
                 "name": obj_name,

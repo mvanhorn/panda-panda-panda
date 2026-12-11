@@ -1531,15 +1531,33 @@ def test_guide_render_html_t3_contract_and_webgl_fallback(tmp_path: Path) -> Non
     assert "[10,41,137]" in gl_text
     assert "[255,106,19]" in gl_text
 
-    # With explicit assembly_offsets -> switches honestly to ASSEMBLE mode
+    # With explicit assembly_offsets -> switches honestly to ASSEMBLE mode, and omitted objects stay stationary ([0,0,0])
     m_asm = tmp_path / "m_asm.json"
     m_asm_data = json.loads(m_path.read_text(encoding="utf-8"))
+    m_asm_data["objects"].append(
+        {"name": "StationaryTrim", "xy_center": [90.0, 175.0], "parts": [{"source": str(cap_stl), "extruder": 1}]}
+    )
     m_asm_data["assembly_offsets"] = {"Cap": [-80.0, 0.0, 12.0]}
     m_asm.write_text(json.dumps(m_asm_data), encoding="utf-8")
+    p3mf_asm = tmp_path / "plate_asm.3mf"
+    bambu_3mf_pack.pack_from_manifest(m_asm, p3mf_asm, auto_brim=False)
     out_gl_asm = tmp_path / "guide_webgl_asm.html"
-    res_gl_asm = bambu_guide.render_webgl_guide(p3mf, out_gl_asm, manifest_path=m_asm)
+    res_gl_asm = bambu_guide.render_webgl_guide(p3mf_asm, out_gl_asm, manifest_path=m_asm)
     assert res_gl_asm["has_explicit_assembly"] is True
-    assert "<span>ASSEMBLE</span>" in out_gl_asm.read_text(encoding="utf-8")
+    gl_asm_text = out_gl_asm.read_text(encoding="utf-8")
+    assert "<span>ASSEMBLE</span>" in gl_asm_text
+    assert '"name":"StationaryTrim","moveVec":[0.0,0.0,0.0]' in gl_asm_text
+
+    # Verify _cluster_reduce_mesh converges within requested target_faces on a dense subdivided grid
+    grid_v = [(float(ix), float(iy), 0.0) for iy in range(25) for ix in range(25)]
+    grid_f = []
+    for iy in range(24):
+        for ix in range(24):
+            a = iy * 25 + ix
+            grid_f.append((a, a + 1, a + 26))
+            grid_f.append((a, a + 26, a + 25))
+    _, red_f, _ = bambu_guide._cluster_reduce_mesh(grid_v, grid_f, [1] * len(grid_f), target_faces=120)
+    assert 0 < len(red_f) <= 120
 
 
 def test_guide_animate_studio_fallback_when_ffmpeg_missing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
