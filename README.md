@@ -6,6 +6,8 @@ Turn ideas, photos, and sketches into multi-color Bambu Lab 3D prints — includ
 
 > Built and battle-tested on a **Bambu Lab P2S + AMS 2 Pro** (`0.4 mm` nozzle), with pure Python 3.9+ stdlib gate scripts (zero pip dependencies required for preflight, packing, CAD turnaround rendering, or slicing gates).
 
+> **Wondering why it's called Panda Panda Panda?** Listen to [this song](https://www.youtube.com/watch?v=E5ONTXHS2mM). 🐼
+
 ---
 
 ## Why Panda Panda Panda?
