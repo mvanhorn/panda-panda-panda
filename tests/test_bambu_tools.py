@@ -1088,6 +1088,33 @@ def test_fit_test_coupons_are_watertight_and_pass_cad_preview(tmp_path: Path) ->
         assert ins["objects"][0]["non_manifold_edges"] == 0
         assert ins["findings"] == [], ins["findings"]
 
+        # Verify consistent outward orientation (every directed half-edge appears exactly once, zero flipped facets)
+        verts, faces = bambu_cad_preview._parse_stl(stl)
+        _, wfaces = bambu_cad_preview._weld_vertices(verts, faces, decimals=4)
+        directed: dict = {}
+        for a, b, c in wfaces:
+            for u, v in ((a, b), (b, c), (c, a)):
+                directed[(u, v)] = directed.get((u, v), 0) + 1
+        assert all(cnt == 1 for cnt in directed.values()), f"{kind} coupon has flipped facets"
+
+    # Fine 0.05mm step produces 5 distinct labels without clipping
+    fine = bambu_fit_test.generate_fit_test_stl(
+        tmp_path / "fine.stl", kind="bore", nominal_mm=6.0, start_clearance=0.2, step_mm=0.05
+    )
+    assert len({s["label"] for s in fine["steps"]}) == 5
+
+
+def test_clip_triangle_preserves_winding_for_all_vertex_rotations() -> None:
+    # Triangle in XY with +Z normal: (0,0,0), (10,0,0), (0,10,0); clip x <= 4 across all 3 cyclic rotations
+    base = ((0.0, 0.0, 0.0), (10.0, 0.0, 0.0), (0.0, 10.0, 0.0))
+    for rot in range(3):
+        t = (base[rot], base[(rot + 1) % 3], base[(rot + 2) % 3])
+        clipped = bambu_cad_preview._clip_triangle_plane(t[0], t[1], t[2], axis_idx=0, cut_pos=4.0)
+        assert clipped
+        for a, b, c in clipped:
+            nz = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+            assert nz > 0.0, f"Flipped winding on rotation {rot}: {a}, {b}, {c}"
+
 
 def test_viewer_http_endpoints_and_parametric_rebuild(tmp_path: Path) -> None:
     import threading
@@ -1128,11 +1155,35 @@ def test_viewer_http_endpoints_and_parametric_rebuild(tmp_path: Path) -> None:
         req = urllib.request.Request(
             f"http://127.0.0.1:{port}/api/rebuild",
             data=json.dumps({"width": 36.0}).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
+            headers={"Content-Type": "application/json", "X-PPP-Token": state["csrf_token"]},
             method="POST",
         )
         rebuilt = json.loads(urllib.request.urlopen(req).read().decode("utf-8"))
         assert rebuilt["mesh"]["bounds_max"][0] == pytest.approx(18.0)
+
+        # Missing CSRF token -> 403
+        import urllib.error
+
+        bad_req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/rebuild",
+            data=json.dumps({"width": 36.0}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc_info:
+            urllib.request.urlopen(bad_req)
+        assert exc_info.value.code == 403
+
+        # Unknown kwarg -> 400
+        bad_kw = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/rebuild",
+            data=json.dumps({"out_path": "/tmp/evil.stl"}).encode("utf-8"),
+            headers={"Content-Type": "application/json", "X-PPP-Token": state["csrf_token"]},
+            method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc_info2:
+            urllib.request.urlopen(bad_kw)
+        assert exc_info2.value.code == 400
     finally:
         server.shutdown()
         server.server_close()

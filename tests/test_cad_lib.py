@@ -34,12 +34,23 @@ def test_counterbore_and_nut_pocket_avoid_hole_ceiling(tmp_path: Path) -> None:
     naive_rcpt = bambu_cad_preview.inspect_cad(naive_stl, render_png=False, receipt_path=tmp_path / "naive.json")
     assert any(f["rule"] == "hole_ceiling" for f in naive_rcpt["findings"]), naive_rcpt["findings"]
 
-    # Sacrificial-bridge counterbore from cad_lib passes hole_ceiling cleanly
+    # Sacrificial-bridge counterbore from cad_lib passes hole_ceiling cleanly AND does not false-trigger pin on M3 bore
     good_cb = cad_lib.fastener_hole("M3", depth=12.0, kind="counterbore")
     good_stl = cad_lib.manifold_to_stl(block - good_cb, tmp_path / "good_cb.stl")
     good_rcpt = bambu_cad_preview.inspect_cad(good_stl, render_png=False, receipt_path=tmp_path / "good.json")
     assert good_rcpt["verdict"] == "PASS"
     assert not any(f["rule"] == "hole_ceiling" for f in good_rcpt["findings"]), good_rcpt["findings"]
+    assert not any(f["rule"] == "pin" for f in good_rcpt["findings"]), good_rcpt["findings"]
+
+    # Top-opening blind tray / pocket floor at Z=4mm must NOT false-trigger floating
+    tray = (
+        m3d.Manifold.cube((30.0, 30.0, 14.0), center=False).translate((-15.0, -15.0, 0.0))
+        - m3d.Manifold.cube((22.0, 22.0, 12.0), center=False).translate((-11.0, -11.0, 4.0))
+    )
+    tray_stl = cad_lib.manifold_to_stl(tray, tmp_path / "tray.stl")
+    tray_rcpt = bambu_cad_preview.inspect_cad(tray_stl, render_png=False, receipt_path=tmp_path / "tray.json")
+    assert tray_rcpt["verdict"] == "PASS", tray_rcpt
+    assert not any(f["rule"] == "floating" for f in tray_rcpt["findings"]), tray_rcpt["findings"]
 
     # Embedded nut pocket reports pause_z_mm
     nut_cut, meta = cad_lib.nut_pocket("M4", depth=12.0, embed=True)
@@ -76,9 +87,18 @@ def test_snap_arm_strain_corbel_and_stand_tilted(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="strain"):
         cad_lib.snap_arm(length=20.0, thickness=2.0, width=6.0, catch_depth=4.0, material="pla")
+    with pytest.raises(ValueError, match="thickness"):
+        cad_lib.snap_arm(length=20.0, thickness=0.0, width=6.0, material="pla")
+
+    # High-strain TPU auto-size must stay non-self-intersecting
+    tpu_arm, _, _ = cad_lib.snap_arm(length=22.0, thickness=2.0, width=6.0, material="tpu", often=False)
+    assert tpu_arm.volume() > 0
 
     c = cad_lib.corbel(width=20.0, projection=12.0, tip_height=5.0)
-    assert c.volume() > 0
+    cbb = c.bounding_box()
+    assert cbb[0] == pytest.approx(-10.0, abs=0.05) and cbb[3] == pytest.approx(10.0, abs=0.05)
+    assert cbb[1] == pytest.approx(0.0, abs=0.05) and cbb[4] == pytest.approx(12.0, abs=0.05)
+    assert cbb[2] == pytest.approx(-17.0, abs=0.05) and cbb[5] == pytest.approx(0.0, abs=0.05)
 
     box = m3d.Manifold.cube((20.0, 20.0, 20.0), center=False)
     tilted = cad_lib.stand_tilted(box, tilt_deg=45.0, axis="x", facet_mm=2.5, add_fins=True)

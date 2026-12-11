@@ -10,6 +10,7 @@ import json
 import os
 import re
 import struct
+import sys
 import tempfile
 import uuid
 import xml.etree.ElementTree as ET
@@ -17,7 +18,11 @@ import zipfile
 from pathlib import Path
 from typing import Any, Dict, FrozenSet, List, Mapping, Optional, Sequence, Tuple
 
-import bambu_cad_preview
+_SCRIPT_DIR = Path(__file__).resolve().parent
+if str(_SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPT_DIR))
+
+import bambu_cad_preview  # noqa: E402
 
 
 OFFICIAL_P2S_PRESETS = frozenset(
@@ -706,9 +711,11 @@ def pack_from_manifest(
                 f'    </part>'
             )
 
+        item_tf_str = str(spec.get("transform", "1 0 0 0 1 0 0 0 1 128.0 128.0 0.0"))
         if auto_brim and merged_verts and merged_faces:
+            world_verts = _apply_affine_3x4(merged_verts, item_tf_str)
             for finding in bambu_cad_preview.check_mesh_brim_triggers(
-                merged_verts, merged_faces, material=resolved_material, object_name=str(spec["name"])
+                world_verts, merged_faces, material=resolved_material, object_name=str(spec["name"])
             ):
                 brim_triggers.append(finding.to_dict())
 
@@ -741,7 +748,7 @@ def pack_from_manifest(
         )
         build_items_xml.append(
             f'  <item objectid="{root_id}" p:UUID="{item_uuid}" '
-            f'transform="{spec.get("transform", "1 0 0 0 1 0 0 0 1 128.0 128.0 0.0")}" printable="1"/>'
+            f'transform="{html.escape(item_tf_str, quote=True)}" printable="1"/>'
         )
         obj_name_esc = html.escape(str(spec["name"]), quote=True)
         model_settings_objs.append(

@@ -36,10 +36,14 @@ def snap_arm(
     - Root strain formula: strain = catch_depth * thickness / (k * length^2) where k=1.09 tapered, 0.67 uniform.
     - Catch cutout adds 0.5mm engagement clearance so the arm rests unbent and avoids plastic creep.
     """
+    if thickness <= 0.0:
+        raise ValueError(f"Snap arm thickness must be > 0, got {thickness}")
     if width < 5.0:
         raise ValueError(f"Snap arm width must be >= 5.0mm, got {width}")
     if length < 10.0 * thickness:
         raise ValueError(f"Snap arm length ({length}mm) must be >= 10 * thickness ({10.0 * thickness}mm)")
+    if catch_depth is not None and catch_depth <= 0.0:
+        raise ValueError(f"catch_depth must be > 0, got {catch_depth}")
     mat = material.strip().lower()
     if mat not in SNAP_STRAIN_LIMIT:
         raise ValueError(f"Unsupported material {material!r}; choose from {sorted(SNAP_STRAIN_LIMIT)}")
@@ -49,8 +53,10 @@ def snap_arm(
     limit = base_limit * (0.60 if often else 1.0)
 
     if catch_depth is None:
-        # Auto-size catch depth to sit comfortably at 85% of the allowable strain limit
-        catch_depth = round(0.85 * limit * k * (length ** 2) / thickness, 3)
+        # Auto-size catch depth to sit at 85% of the allowable strain limit, bounded so hook fits along arm length
+        strain_catch = 0.85 * limit * k * (length ** 2) / thickness
+        max_geom_catch = max(0.3, (length - thickness * 1.5 - 1.5) * math.tan(math.radians(30.0)) / (2.0 if release else 1.0))
+        catch_depth = round(min(strain_catch, max_geom_catch), 3)
 
     strain = (catch_depth * thickness) / (k * (length ** 2))
     if strain > base_limit * 1.001:
@@ -62,9 +68,14 @@ def snap_arm(
     tip_t = thickness * 0.5 if taper else thickness
     lead_len = catch_depth / math.tan(math.radians(30.0))
     back_len = lead_len if release else 0.0
-    hook_x_back = max(thickness * 1.5, length - lead_len - back_len - 1.0)
+    if lead_len + back_len + thickness * 1.5 + 0.5 > length:
+        raise ValueError(
+            f"Hook footprint ({lead_len + back_len:.2f}mm) is too long for arm length {length:.2f}mm; "
+            f"increase length or lower catch_depth."
+        )
+    hook_x_back = length - lead_len - back_len - 0.5
     hook_x_peak = hook_x_back + back_len
-    hook_x_tip = min(length, hook_x_peak + lead_len)
+    hook_x_tip = hook_x_peak + lead_len
 
     # 2D profile in XY (CCW) with structural root relief fillet approximated by chamfered root foot
     relief = 0.5 * thickness
@@ -120,8 +131,10 @@ def corbel(width: float, projection: float, tip_height: float = 5.0) -> m3d.Mani
         (projection, 0.0),
     ]
     extruded = m3d.Manifold.extrude(m3d.CrossSection([pts]), width)
-    # Profile is in XY and extruded along +Z; rotate so extrusion is along X (centered) and profile is in YZ
-    return extruded.rotate((0.0, 90.0, 0.0)).rotate((0.0, 0.0, 90.0)).translate((-width * 0.5, 0.0, 0.0))
+    # Profile is in XY (x in [0, projection], y in [-total_drop, 0]) and extruded along +Z [0, width].
+    # RotX(+90) then RotZ(+90) maps (x, y, z) -> (x, -z, y) -> (z, x, y), placing:
+    # X in [-width/2, width/2], Y in [0, projection], Z in [-total_drop, 0].
+    return extruded.rotate((90.0, 0.0, 0.0)).rotate((0.0, 0.0, 90.0)).translate((-width * 0.5, 0.0, 0.0))
 
 
 def stand_tilted(

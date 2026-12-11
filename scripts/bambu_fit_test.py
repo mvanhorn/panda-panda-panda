@@ -169,6 +169,10 @@ def generate_fit_test_stl(
         raise ValueError(f"nominal_mm must be >= 2.0mm (holes/pegs under 2mm do not print cleanly), got {nominal_mm}")
     if thickness_mm < 2.0:
         raise ValueError(f"thickness_mm must be >= 2.0mm, got {thickness_mm}")
+    if peg_height_mm <= 0.0:
+        raise ValueError(f"peg_height_mm must be > 0, got {peg_height_mm}")
+    if slot_depth_mm is not None and slot_depth_mm <= 0.0:
+        raise ValueError(f"slot_depth_mm must be > 0, got {slot_depth_mm}")
 
     clearances = compute_clearance_steps(start_clearance, step=step_mm, count=count, floor=0.1)
     max_clr = max(clearances)
@@ -179,14 +183,23 @@ def generate_fit_test_stl(
         else feature_span_x
     )
 
-    tab_w = max(18.0, round(feature_span_x + 8.0, 2))
-    label_d = 9.0  # Back strip carrying raised step numbers (1..5 or .1..5)
+    # Use 2 decimal digits if step_mm is finer than 0.1mm so labels remain distinct.
+    use_two_dec = abs((step_mm * 10.0) - round(step_mm * 10.0)) > 1e-4
+
+    def _fmt_label(val: float) -> str:
+        s = f"{val:.2f}" if use_two_dec else f"{val:.1f}"
+        return s.lstrip("0") if val < 1.0 else s
+
+    labels = [_fmt_label(c) for c in clearances]
+    max_text_cols = max((len(lbl) * 6 - 1 for lbl in labels), default=11)
+    nx = max(20, max_text_cols + 2)
+    ny_lbl = 9
+    # Keep raised-glyph pixel width >= 1.05mm so every letter stroke exceeds the 1.0mm 0.4mm-nozzle min_wall floor.
+    tab_w = max(21.0, round(feature_span_x + 8.0, 2), round(nx * 1.05, 2))
+    label_d = round(ny_lbl * 1.05, 2)
     feat_d = max(16.0, round(feature_span_y + 8.0, 2))
     total_d = label_d + feat_d
 
-    # Grid resolution per tab: 18 X cols x 9 Y rows in label zone; 18 x 12 perimeter segments in feature zone.
-    nx = 18
-    ny_lbl = 9
     ny_feat = 12
     relief_h = 0.8
 
@@ -199,8 +212,7 @@ def generate_fit_test_stl(
         y_split = label_d
         y_front = total_d
 
-        # Label text: compact ".1", ".2", ".3" (or "1.0" if >=1.0) so it fits cleanly in 18 cells
-        lbl_str = f"{clr:.1f}".lstrip("0") if clr < 1.0 else f"{clr:.1f}"
+        lbl_str = labels[idx]
         mask = _label_grid_for_text(lbl_str, nx, ny_lbl)
         dx = (x1 - x0) / nx
         dy_l = label_d / ny_lbl
@@ -221,19 +233,19 @@ def generate_fit_test_stl(
                 # Bottom cell (-Z normal)
                 _add_quad(tris, (xa, ya, 0.0), (xa, yb, 0.0), (xb, yb, 0.0), (xb, ya, 0.0))
 
-                # Internal raised-glyph side steps
+                # Internal raised-glyph side steps (strictly outward-facing CCW winding)
                 if ix > 0 and z_top(ix - 1, iy) < zt:
                     zl = z_top(ix - 1, iy)
-                    _add_quad(tris, (xa, ya, zl), (xa, yb, zl), (xa, yb, zt), (xa, ya, zt))
+                    _add_quad(tris, (xa, ya, zl), (xa, ya, zt), (xa, yb, zt), (xa, yb, zl))
                 if ix + 1 < nx and z_top(ix + 1, iy) < zt:
                     zr = z_top(ix + 1, iy)
-                    _add_quad(tris, (xb, ya, zr), (xb, ya, zt), (xb, yb, zt), (xb, yb, zr))
+                    _add_quad(tris, (xb, ya, zr), (xb, yb, zr), (xb, yb, zt), (xb, ya, zt))
                 if iy > 0 and z_top(ix, iy - 1) < zt:
                     zb = z_top(ix, iy - 1)
-                    _add_quad(tris, (xa, ya, zb), (xa, ya, zt), (xb, ya, zt), (xb, ya, zb))
+                    _add_quad(tris, (xa, ya, zb), (xb, ya, zb), (xb, ya, zt), (xa, ya, zt))
                 if iy + 1 < ny_lbl and z_top(ix, iy + 1) < zt:
                     zf = z_top(ix, iy + 1)
-                    _add_quad(tris, (xa, yb, zf), (xb, yb, zf), (xb, yb, zt), (xa, yb, zt))
+                    _add_quad(tris, (xa, yb, zf), (xa, yb, zt), (xb, yb, zt), (xb, yb, zf))
 
         # Label zone back exterior wall (y = 0, -Y normal)
         for ix in range(nx):

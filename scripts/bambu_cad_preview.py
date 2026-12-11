@@ -440,7 +440,7 @@ def _check_connected_solids(
         vert_to_faces[c].append(fi)
 
     visited = [False] * len(wfaces)
-    components: List[Tuple[float, int, Tuple[float, float, float]]] = []
+    raw_components: List[Tuple[float, int, Tuple[float, float, float]]] = []
     for start in range(len(wfaces)):
         if visited[start]:
             continue
@@ -467,10 +467,17 @@ def _check_connected_solids(
             cy += (ay + by + cy_v) / 3.0
             cz += (az + bz + cz_v) / 3.0
         vol = vol6 / 6.0
-        # Negative-volume shells are internal sealed cavities, not separate solid pieces.
-        if vol >= -1e-3:
-            n_f = max(len(comp_faces), 1)
-            components.append((abs(vol), len(comp_faces), (cx / n_f, cy / n_f, cz / n_f)))
+        n_f = max(len(comp_faces), 1)
+        raw_components.append((vol, len(comp_faces), (cx / n_f, cy / n_f, cz / n_f)))
+
+    # If the overall mesh has inverted winding (negative total signed volume), flip signs before cavity filtering.
+    total_signed = sum(item[0] for item in raw_components)
+    sign = -1.0 if total_signed < -1e-6 else 1.0
+    components = [
+        (abs(vol), cnt, ctr)
+        for vol, cnt, ctr in raw_components
+        if vol * sign >= -1e-3
+    ]
 
     if len(components) <= 1:
         return []
@@ -618,14 +625,19 @@ def _check_floating_regions(
     wverts, wfaces = _weld_vertices(verts, faces, decimals=4)
     if not wfaces:
         return []
+    wnormals, _, wcentroids, _ = _face_geom(wverts, wfaces)
     adj: Dict[int, set] = defaultdict(set)
-    for a, b, c in wfaces:
+    vert_faces: Dict[int, List[int]] = defaultdict(list)
+    for fi, (a, b, c) in enumerate(wfaces):
         adj[a].add(b)
         adj[a].add(c)
         adj[b].add(a)
         adj[b].add(c)
         adj[c].add(a)
         adj[c].add(b)
+        vert_faces[a].append(fi)
+        vert_faces[b].append(fi)
+        vert_faces[c].append(fi)
 
     z_eps = 0.05
     visited = [False] * len(wverts)
@@ -653,26 +665,55 @@ def _check_floating_regions(
                     q.append(nb)
         if not is_local_min or not plateau:
             continue
-        # Confirm it is genuinely floating in air (not sitting directly on a lower solid surface of the same part)
+
+        # Identify flat horizontal faces belonging to this plateau.
+        # An upward-facing plateau (nz > 0.5) is a top-opening blind pocket / tray floor sitting on solid material.
+        plateau_set = set(plateau)
+        down_face_pts: List[Tuple[float, float, float]] = []
+        up_face_count = 0
+        for u in plateau:
+            for fi in vert_faces[u]:
+                a, b, c = wfaces[fi]
+                if a in plateau_set and b in plateau_set and c in plateau_set:
+                    if wnormals[fi][2] > 0.5:
+                        up_face_count += 1
+                    elif wnormals[fi][2] < -0.5:
+                        down_face_pts.append(wcentroids[fi])
+
+        if up_face_count > 0 and not down_face_pts:
+            continue
+
+        # Pick an on-surface probe point (prefer an actual downward face centroid so rings don't probe their hole)
+        if down_face_pts:
+            px, py, pz = down_face_pts[0]
+        else:
+            px, py, pz = wverts[plateau[0]]
+
+        # Cast a -Z ray from slightly below the plateau; an odd hit count means the point below is INSIDE solid plastic
+        # (e.g. floor of a blind pocket/tray), and a hit within 0.25mm means direct support below.
+        hit_count = 0
+        supported_directly = False
+        # Tiny deterministic XY jitter avoids hitting shared triangle edges directly
+        ox, oy, oz = px + 1.37e-4, py + 2.11e-4, pz - 0.02
+        for a, b, c in wfaces:
+            v0, v1, v2 = wverts[a], wverts[b], wverts[c]
+            if min(v0[2], v1[2], v2[2]) > oz:
+                continue
+            if max(v0[0], v1[0], v2[0]) < ox - 1e-4 or min(v0[0], v1[0], v2[0]) > ox + 1e-4:
+                continue
+            if max(v0[1], v1[1], v2[1]) < oy - 1e-4 or min(v0[1], v1[1], v2[1]) > oy + 1e-4:
+                continue
+            hit = _ray_hits_triangle(ox, oy, oz, 0.0, 0.0, -1.0, v0, v1, v2)
+            if hit is not None:
+                hit_count += 1
+                if hit < 0.25:
+                    supported_directly = True
+        if supported_directly or (hit_count % 2 == 1):
+            continue
+
         cx = sum(wverts[u][0] for u in plateau) / len(plateau)
         cy = sum(wverts[u][1] for u in plateau) / len(plateau)
         cz = sum(wverts[u][2] for u in plateau) / len(plateau)
-        # Cast downward ray from slightly below plateau; if a triangle is directly below within 0.25mm, skip
-        supported_directly = False
-        for a, b, c in wfaces:
-            v0, v1, v2 = wverts[a], wverts[b], wverts[c]
-            if min(v0[2], v1[2], v2[2]) > cz:
-                continue
-            if max(v0[0], v1[0], v2[0]) < cx - 1e-4 or min(v0[0], v1[0], v2[0]) > cx + 1e-4:
-                continue
-            if max(v0[1], v1[1], v2[1]) < cy - 1e-4 or min(v0[1], v1[1], v2[1]) > cy + 1e-4:
-                continue
-            hit = _ray_hits_triangle(cx, cy, cz - 0.02, 0.0, 0.0, -1.0, v0, v1, v2)
-            if hit is not None and hit < 0.25:
-                supported_directly = True
-                break
-        if supported_directly:
-            continue
         findings.append(
             Finding(
                 rule="floating",
@@ -687,7 +728,7 @@ def _check_floating_regions(
                 object_name=object_name,
             )
         )
-        break  # Report the lowest/first floating island cleanly
+        break
     return findings
 
 
@@ -1049,25 +1090,24 @@ def _check_warp_and_stability(
 def _check_skinny_pins(
     verts: Sequence[Tuple[float, float, float]],
     faces: Sequence[Tuple[int, int, int]],
+    normals: Sequence[Tuple[float, float, float]],
     bed_z: float,
     z_max: float,
     object_name: str,
 ) -> List[Finding]:
-    """Detect tall slender free-standing vertical pins (< 5mm diameter and height > 2 * diameter)."""
+    """Detect tall slender free-standing vertical pins (< 5mm diameter and height > 2 * diameter), excluding internal bores."""
     height = z_max - bed_z
     if height < 6.0 or not faces:
         return []
 
     n_slices = 14
     step = height / (n_slices + 1)
-    # Track candidate small cross-section clusters across consecutive Z slices
     tracks: List[Dict[str, Any]] = []
 
     for si in range(1, n_slices + 1):
         z_cut = bed_z + si * step
-        # Collect midpoint XY of triangle edges crossing z_cut
-        segs: List[Tuple[Tuple[float, float], Tuple[float, float]]] = []
-        for a, b, c in faces:
+        segs: List[Tuple[Tuple[float, float], Tuple[float, float], Tuple[float, float]]] = []
+        for fi, (a, b, c) in enumerate(faces):
             va, vb, vc = verts[a], verts[b], verts[c]
             zmin = min(va[2], vb[2], vc[2])
             zmax = max(va[2], vb[2], vc[2])
@@ -1081,21 +1121,21 @@ def _check_skinny_pins(
                         t = (z_cut - p[2]) / dz
                         pts.append((p[0] + t * (q[0] - p[0]), p[1] + t * (q[1] - p[1])))
             if len(pts) >= 2:
-                segs.append((pts[0], pts[1]))
+                nx, ny, _ = normals[fi]
+                segs.append((pts[0], pts[1], (nx, ny)))
 
         if not segs:
             continue
 
-        # Connected components of segments via quantized endpoints
-        node_adj: Dict[Tuple[int, int], List[Tuple[int, int]]] = defaultdict(list)
+        node_adj: Dict[Tuple[int, int], List[Tuple[Tuple[int, int], int]]] = defaultdict(list)
         node_xy: Dict[Tuple[int, int], Tuple[float, float]] = {}
-        for p, q in segs:
+        for seg_idx, (p, q, _) in enumerate(segs):
             kp = (int(round(p[0] * 100)), int(round(p[1] * 100)))
             kq = (int(round(q[0] * 100)), int(round(q[1] * 100)))
             node_xy[kp] = p
             node_xy[kq] = q
-            node_adj[kp].append(kq)
-            node_adj[kq].append(kp)
+            node_adj[kp].append((kq, seg_idx))
+            node_adj[kq].append((kp, seg_idx))
 
         seen: set = set()
         small_loops: List[Tuple[float, float, float]] = []
@@ -1106,12 +1146,14 @@ def _check_skinny_pins(
             seen.add(nk)
             xs: List[float] = []
             ys: List[float] = []
+            loop_segs: set = set()
             while q:
                 u = q.popleft()
                 ux, uy = node_xy[u]
                 xs.append(ux)
                 ys.append(uy)
-                for nb in node_adj[u]:
+                for nb, seg_idx in node_adj[u]:
+                    loop_segs.add(seg_idx)
                     if nb not in seen:
                         seen.add(nb)
                         q.append(nb)
@@ -1119,7 +1161,18 @@ def _check_skinny_pins(
             dy = max(ys) - min(ys)
             dia = max(dx, dy)
             if 0.4 < dia < 5.0 and min(dx, dy) > 0.3:
-                small_loops.append(((min(xs) + max(xs)) * 0.5, (min(ys) + max(ys)) * 0.5, dia))
+                cx = (min(xs) + max(xs)) * 0.5
+                cy = (min(ys) + max(ys)) * 0.5
+                # Distinguish solid external pins (outward XY normals point away from loop center)
+                # from internal cylindrical screw bores (normals point inward toward loop center).
+                radial_dot = 0.0
+                for seg_idx in loop_segs:
+                    p, q_pt, (nx, ny) = segs[seg_idx]
+                    mx = 0.5 * (p[0] + q_pt[0])
+                    my = 0.5 * (p[1] + q_pt[1])
+                    radial_dot += nx * (mx - cx) + ny * (my - cy)
+                if radial_dot > 0.0:
+                    small_loops.append((cx, cy, dia))
 
         for cx, cy, dia in small_loops:
             matched = None
@@ -1500,31 +1553,34 @@ def _clip_triangle_plane(
     axis_idx: int,
     cut_pos: float,
 ) -> List[Tuple[Tuple[float, float, float], Tuple[float, float, float], Tuple[float, float, float]]]:
-    """Clip triangle to half-space coord[axis_idx] <= cut_pos."""
-    pts = [v0, v1, v2]
-    inside = [p for p in pts if p[axis_idx] <= cut_pos + 1e-6]
-    outside = [p for p in pts if p[axis_idx] > cut_pos + 1e-6]
-    if len(inside) == 3:
-        return [(v0, v1, v2)]
-    if len(inside) == 0:
-        return []
+    """Clip triangle to half-space coord[axis_idx] <= cut_pos using cyclic Sutherland-Hodgman (preserves winding)."""
+    limit = cut_pos + 1e-6
+    poly = (v0, v1, v2)
 
     def interp(a: Tuple[float, float, float], b: Tuple[float, float, float]) -> Tuple[float, float, float]:
         denom = b[axis_idx] - a[axis_idx]
         t = (cut_pos - a[axis_idx]) / denom if abs(denom) > 1e-12 else 0.0
         return (a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1]), a[2] + t * (b[2] - a[2]))
 
-    if len(inside) == 1:
-        a = inside[0]
-        b, c = outside[0], outside[1]
-        return [(a, interp(a, b), interp(a, c))]
+    out: List[Tuple[float, float, float]] = []
+    for i in range(3):
+        a = poly[i]
+        b = poly[(i + 1) % 3]
+        a_in = a[axis_idx] <= limit
+        b_in = b[axis_idx] <= limit
+        if a_in and b_in:
+            out.append(b)
+        elif a_in and not b_in:
+            out.append(interp(a, b))
+        elif not a_in and b_in:
+            out.append(interp(a, b))
+            out.append(b)
 
-    # Two vertices inside, one outside -> split quad into 2 triangles
-    a, b = inside[0], inside[1]
-    c = outside[0]
-    ac = interp(a, c)
-    bc = interp(b, c)
-    return [(a, b, bc), (a, bc, ac)]
+    if len(out) < 3:
+        return []
+    if len(out) == 3:
+        return [(out[0], out[1], out[2])]
+    return [(out[0], out[1], out[2]), (out[0], out[2], out[3])]
 
 
 def _parse_cut_spec(cut_spec: Optional[str]) -> Optional[Tuple[int, float, str]]:
@@ -2116,7 +2172,7 @@ def inspect_cad(
         raw_findings.extend(
             _check_warp_and_stability(merged_verts, merged_faces, normals, areas, centroids, omin[2], z_max, material, obj_name)
         )
-        raw_findings.extend(_check_skinny_pins(merged_verts, merged_faces, omin[2], z_max, obj_name))
+        raw_findings.extend(_check_skinny_pins(merged_verts, merged_faces, normals, omin[2], z_max, obj_name))
 
         obj_reports.append(
             {

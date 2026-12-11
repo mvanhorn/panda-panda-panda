@@ -9,6 +9,7 @@ import base64
 import http.server
 import json
 import math
+import secrets
 import socketserver
 import struct
 import subprocess
@@ -19,7 +20,13 @@ import webbrowser
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-import bambu_cad_preview
+_SCRIPT_DIR = Path(__file__).resolve().parent
+if str(_SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPT_DIR))
+
+import bambu_cad_preview  # noqa: E402
+
+MAX_REBUILD_BODY_BYTES = 65536
 
 
 def _pack_scene_buffers(scene: Dict[str, Any]) -> Dict[str, Any]:
@@ -133,9 +140,9 @@ def extract_parametric_schema(script_path: Path, fn_name: str = "build") -> List
             hi = max(default_val * 3, default_val + 10)
             params.append({"name": arg.arg, "kind": "int", "default": default_val, "min": lo, "max": hi, "step": 1})
         elif isinstance(default_val, float):
-            lo = max(0.2, round(default_val * 0.25, 2)) if default_val > 0 else round(default_val * 2.0, 2)
+            lo = min(default_val, round(default_val * 0.25, 3)) if default_val > 0 else round(default_val * 2.0, 3)
             hi = max(round(default_val * 2.5, 2), round(default_val + 20.0, 2))
-            step = 0.1 if default_val <= 10.0 else 0.5
+            step = 0.05 if abs(default_val) < 1.0 else (0.1 if abs(default_val) <= 10.0 else 0.5)
             params.append({"name": arg.arg, "kind": "float", "default": default_val, "min": lo, "max": hi, "step": step})
         elif isinstance(default_val, str):
             params.append({"name": arg.arg, "kind": "str", "default": default_val})
@@ -161,13 +168,16 @@ def rebuild_parametric_script(
         "kwargs = json.loads(params_json)\n"
         "fn(out_path=Path(out_path), **kwargs)\n"
     )
-    proc = subprocess.run(
-        [sys.executable, "-c", runner, str(script_path), fn_name, json.dumps(params), str(out_stl)],
-        capture_output=True,
-        text=True,
-        timeout=timeout_s,
-        check=False,
-    )
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-c", runner, str(script_path), fn_name, json.dumps(params), str(out_stl)],
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return False, f"Parametric rebuild timed out after {timeout_s}s"
     if proc.returncode != 0:
         err = (proc.stderr or proc.stdout or f"exit code {proc.returncode}").strip()
         return False, err[-1500:]
@@ -301,7 +311,8 @@ gl.attachShader(prog, compile(gl.VERTEX_SHADER, VS));
 gl.attachShader(prog, compile(gl.FRAGMENT_SHADER, FS));
 gl.linkProgram(prog);
 
-let vao = null, vertCount = 0;
+let vao = null, vbos = [], vertCount = 0;
+const CSRF_TOKEN = __PPP_CSRF_TOKEN__;
 let boundsMin = [0,0,0], boundsMax = [10,10,10], center = [5,5,5], radius = 20;
 let yaw = -0.66, pitch = 0.42, dist = 45, panX = 0, panY = 0;
 let cutAxis = -1, cutVal = 0;
@@ -326,11 +337,13 @@ function uploadMesh(data) {
   vertCount = data.vertex_count;
 
   if (vao) gl.deleteVertexArray(vao);
+  vbos.forEach(b => gl.deleteBuffer(b));
+  vbos = [];
   vao = gl.createVertexArray(); gl.bindVertexArray(vao);
 
   const bindBuf = (attr, arr, size, type, norm) => {
     const loc = gl.getAttribLocation(prog, attr);
-    const buf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+    const buf = gl.createBuffer(); vbos.push(buf); gl.bindBuffer(gl.ARRAY_BUFFER, buf);
     gl.bufferData(gl.ARRAY_BUFFER, arr, gl.STATIC_DRAW);
     gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, size, type, norm, 0, 0);
   };
@@ -434,13 +447,21 @@ function onCutSlide() {
 
 function renderFindings(findings) {
   const el = document.getElementById('findingsList');
-  if (!findings || !findings.length) { el.innerHTML = '<div class="ok">All FDM printability checks passed.</div>'; return; }
-  el.innerHTML = '';
+  el.textContent = '';
+  if (!findings || !findings.length) {
+    const ok = document.createElement('div'); ok.className = 'ok'; ok.textContent = 'All FDM printability checks passed.';
+    el.appendChild(ok); return;
+  }
   findings.forEach(f => {
     const div = document.createElement('div');
     div.className = 'finding ' + (f.severity === 'fail' ? 'fail' : '');
-    const loc = f.where ? `at (${f.where.join(', ')}) mm` : '';
-    div.innerHTML = `<div class="lbl">${f.severity} - ${f.label}</div><div class="txt">${f.plain}</div>${loc ? `<div class="loc">${loc}</div>` : ''}`;
+    const lbl = document.createElement('div'); lbl.className = 'lbl'; lbl.textContent = `${f.severity} - ${f.label}`;
+    const txt = document.createElement('div'); txt.className = 'txt'; txt.textContent = String(f.plain || '');
+    div.appendChild(lbl); div.appendChild(txt);
+    if (Array.isArray(f.where)) {
+      const loc = document.createElement('div'); loc.className = 'loc'; loc.textContent = `at (${f.where.join(', ')}) mm`;
+      div.appendChild(loc);
+    }
     div.onclick = () => { activePin = f.where || null; draw(); };
     el.appendChild(div);
   });
@@ -450,13 +471,14 @@ let paramValues = {};
 function renderParams(schema) {
   if (!schema || !schema.length) return;
   document.getElementById('paramsCard').style.display = 'block';
-  const box = document.getElementById('paramsList'); box.innerHTML = '';
+  const box = document.getElementById('paramsList'); box.textContent = '';
   schema.forEach(p => {
     paramValues[p.name] = p.default;
     const wrap = document.createElement('div'); wrap.style.margin = '8px 0';
     const header = document.createElement('div'); header.className = 'row';
+    const lbl = document.createElement('label'); lbl.textContent = String(p.name);
     const valSpan = document.createElement('span'); valSpan.textContent = String(p.default);
-    header.innerHTML = `<label>${p.name}</label>`; header.appendChild(valSpan);
+    header.appendChild(lbl); header.appendChild(valSpan);
     wrap.appendChild(header);
     let inp;
     if (p.kind === 'choice') {
@@ -480,7 +502,11 @@ function renderParams(schema) {
 
 async function triggerRebuild() {
   const st = document.getElementById('paramStatus'); st.textContent = 'Rebuilding...';
-  const res = await fetch('/api/rebuild', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(paramValues) });
+  const res = await fetch('/api/rebuild', {
+    method: 'POST',
+    headers: {'Content-Type':'application/json', 'X-PPP-Token': CSRF_TOKEN},
+    body: JSON.stringify(paramValues)
+  });
   const data = await res.json();
   if (!res.ok) { st.textContent = data.error || 'Rebuild failed'; return; }
   st.textContent = '';
@@ -518,33 +544,38 @@ def build_viewer_state(
     tmp_dir: Optional[tempfile.TemporaryDirectory] = None
     params_schema: List[Dict[str, Any]] = []
 
-    if script_path is not None:
-        params_schema = extract_parametric_schema(script_path, fn_name=fn_name)
+    try:
+        if script_path is not None:
+            params_schema = extract_parametric_schema(script_path, fn_name=fn_name)
+            if model_path is None:
+                tmp_dir = tempfile.TemporaryDirectory(prefix="ppp_viewer_")
+                model_path = Path(tmp_dir.name) / f"{script_path.stem}.stl"
+                ok, err = rebuild_parametric_script(script_path, {}, model_path, fn_name=fn_name)
+                if not ok:
+                    raise RuntimeError(f"Initial build of {script_path.name} failed: {err}")
+
         if model_path is None:
-            tmp_dir = tempfile.TemporaryDirectory(prefix="ppp_viewer_")
-            model_path = Path(tmp_dir.name) / f"{script_path.stem}.stl"
-            ok, err = rebuild_parametric_script(script_path, {}, model_path, fn_name=fn_name)
-            if not ok:
-                raise RuntimeError(f"Initial build of {script_path.name} failed: {err}")
+            raise ValueError("Provide either --input MODEL or --script PART.py")
 
-    if model_path is None:
-        raise ValueError("Provide either --input MODEL or --script PART.py")
+        scene = bambu_cad_preview._load_scene(model_path)
+        mesh_buf = _pack_scene_buffers(scene)
 
-    scene = bambu_cad_preview._load_scene(model_path)
-    mesh_buf = _pack_scene_buffers(scene)
-
-    if findings_path is not None and findings_path.is_file():
-        rcpt = json.loads(findings_path.read_text(encoding="utf-8"))
-        findings = rcpt.get("findings") or []
-    else:
-        with tempfile.TemporaryDirectory(prefix="ppp_inspect_") as td:
-            rcpt = bambu_cad_preview.inspect_cad(
-                model_path,
-                render_png=False,
-                receipt_path=Path(td) / "receipt.json",
-                material=material,
-            )
+        if findings_path is not None and findings_path.is_file():
+            rcpt = json.loads(findings_path.read_text(encoding="utf-8"))
             findings = rcpt.get("findings") or []
+        else:
+            with tempfile.TemporaryDirectory(prefix="ppp_inspect_") as td:
+                rcpt = bambu_cad_preview.inspect_cad(
+                    model_path,
+                    render_png=False,
+                    receipt_path=Path(td) / "receipt.json",
+                    material=material,
+                )
+                findings = rcpt.get("findings") or []
+    except Exception:
+        if tmp_dir is not None:
+            tmp_dir.cleanup()
+        raise
 
     return {
         "title": model_path.name,
@@ -555,6 +586,7 @@ def build_viewer_state(
         "params": params_schema,
         "mesh": mesh_buf,
         "findings": findings,
+        "csrf_token": secrets.token_urlsafe(16),
         "_tmp_dir": tmp_dir,
         "_lock": threading.Lock(),
     }
@@ -562,10 +594,18 @@ def build_viewer_state(
 
 def make_viewer_server(state: Dict[str, Any], host: str = "127.0.0.1", port: int = 0) -> _ReusableTCPServer:
     """Create a localhost-only HTTP server serving the offline WebGL2 workbench."""
+    csrf_token = str(state.setdefault("csrf_token", secrets.token_urlsafe(16)))
+    rendered_html = _VIEWER_HTML.replace("__PPP_CSRF_TOKEN__", json.dumps(csrf_token)).encode("utf-8")
+    allowed_param_names = {p["name"] for p in (state.get("params") or [])}
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
+
+        def _valid_local_host(self) -> bool:
+            raw_host = (self.headers.get("Host") or "").strip().lower()
+            hostname = raw_host.split(":", 1)[0]
+            return hostname in ("127.0.0.1", "localhost", "")
 
         def _send_json(self, code: int, payload: Dict[str, Any]) -> None:
             raw = json.dumps(payload).encode("utf-8")
@@ -576,13 +616,15 @@ def make_viewer_server(state: Dict[str, Any], host: str = "127.0.0.1", port: int
             self.wfile.write(raw)
 
         def do_GET(self) -> None:  # noqa: N802
+            if not self._valid_local_host():
+                self._send_json(403, {"error": "Forbidden host header"})
+                return
             if self.path in ("/", "/index.html"):
-                raw = _VIEWER_HTML.encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.send_header("Content-Length", str(len(raw)))
+                self.send_header("Content-Length", str(len(rendered_html)))
                 self.end_headers()
-                self.wfile.write(raw)
+                self.wfile.write(rendered_html)
                 return
             if self.path == "/api/scene":
                 with state["_lock"]:
@@ -597,19 +639,40 @@ def make_viewer_server(state: Dict[str, Any], host: str = "127.0.0.1", port: int
             self._send_json(404, {"error": "not found"})
 
         def do_POST(self) -> None:  # noqa: N802
+            if not self._valid_local_host():
+                self._send_json(403, {"error": "Forbidden host header"})
+                return
             if self.path != "/api/rebuild":
                 self._send_json(404, {"error": "not found"})
                 return
             if state["script_path"] is None:
                 self._send_json(400, {"error": "Viewer was not launched with --script"})
                 return
-            length = int(self.headers.get("Content-Length", "0"))
-            body = self.rfile.read(length).decode("utf-8") if length > 0 else "{}"
+            if (self.headers.get("X-PPP-Token") or "").strip() != csrf_token:
+                self._send_json(403, {"error": "Missing or invalid X-PPP-Token"})
+                return
             try:
-                params = json.loads(body)
+                length = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                self._send_json(400, {"error": "Invalid Content-Length header"})
+                return
+            if length < 0 or length > MAX_REBUILD_BODY_BYTES:
+                self._send_json(413, {"error": f"Request body exceeds {MAX_REBUILD_BODY_BYTES} byte limit"})
+                return
+            body = self.rfile.read(length).decode("utf-8", errors="replace") if length > 0 else "{}"
+            try:
+                raw_params = json.loads(body)
             except json.JSONDecodeError as exc:
                 self._send_json(400, {"error": f"Invalid JSON: {exc}"})
                 return
+            if not isinstance(raw_params, dict):
+                self._send_json(400, {"error": "Parameters payload must be a JSON object"})
+                return
+            unknown = [k for k in raw_params if k not in allowed_param_names]
+            if unknown:
+                self._send_json(400, {"error": f"Unknown parameter(s): {', '.join(sorted(unknown))}"})
+                return
+            params = {k: raw_params[k] for k in raw_params if k in allowed_param_names}
             with state["_lock"]:
                 with tempfile.TemporaryDirectory(prefix="ppp_rebuild_") as td:
                     out_stl = Path(td) / f"{state['script_path'].stem}.stl"
@@ -617,7 +680,8 @@ def make_viewer_server(state: Dict[str, Any], host: str = "127.0.0.1", port: int
                         state["script_path"], params, out_stl, fn_name=state["fn_name"]
                     )
                     if not ok:
-                        self._send_json(400, {"error": err})
+                        code = 504 if (err and "timed out" in err.lower()) else 400
+                        self._send_json(code, {"error": err})
                         return
                     scene = bambu_cad_preview._load_scene(out_stl)
                     mesh_buf = _pack_scene_buffers(scene)
@@ -669,6 +733,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 pass
             finally:
                 server.server_close()
+                if state.get("_tmp_dir") is not None:
+                    state["_tmp_dir"].cleanup()
             return 0
         except Exception as exc:
             print(json.dumps({"error": str(exc)}, indent=2))
