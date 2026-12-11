@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Pure-stdlib CAD geometry lint, 4-angle colored turnaround PNG previewer, and SHA-256 receipt emitter."""
+"""Pure-stdlib CAD FDM printability linter, multi-view/cross-section PNG previewer, and SHA-256 receipt emitter."""
 
 from __future__ import annotations
 
@@ -9,17 +9,50 @@ import datetime
 import hashlib
 import json
 import math
+import random
 import struct
 import xml.etree.ElementTree as ET
 import zipfile
 import zlib
-from collections import Counter
+from collections import Counter, defaultdict, deque
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Tuple
+from typing import Any, Dict, FrozenSet, List, Mapping, Optional, Sequence, Tuple
 
 
 DEFAULT_MIN_CHARACTER_HEIGHT_MM = 70.0
 DEFAULT_Z_CONTACT_TOLERANCE_MM = 0.25
+DEFAULT_NOZZLE_MM = 0.4
+DEFAULT_OVERHANG_LIMIT_DEG = 45.0
+DEFAULT_OVERHANG_MIN_AREA_MM2 = 25.0
+DEFAULT_BED_MM = (256.0, 256.0, 256.0)
+DEFAULT_WARP_AREA_PLA_MM2 = 20000.0
+DEFAULT_WALL_PROBES = 2500
+
+MATERIAL_SHRINK_FACTOR: Dict[str, float] = {
+    "pla": 1.0,
+    "petg": 1.0,
+    "abs": 5.0,
+    "asa": 5.0,
+    "pc": 8.0,
+    "pp": 8.0,
+}
+
+RULE_LABELS: Dict[str, str] = {
+    "solids": "not one piece",
+    "mesh": "mesh has holes",
+    "build_volume": "too big",
+    "floating": "starts on air",
+    "overhang": "steep slope",
+    "min_wall": "thin wall",
+    "hole_ceiling": "hole on air",
+    "warp_risk": "corners lift",
+    "stability": "tips over",
+    "pin": "skinny pin",
+    "character_scale": "too small",
+    "bed_clip": "below bed",
+}
+
 PAINT_CODE_TO_SLOT = {"4": 1, "8": 2, "0C": 3, "1C": 4}
 DEFAULT_SLOT_RGB = {
     1: (230, 230, 230),
@@ -83,9 +116,43 @@ _FONT_5X7: Dict[str, Tuple[int, ...]] = {
     ":": (0x00, 0x04, 0x04, 0x00, 0x04, 0x04, 0x00),
     ".": (0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C),
     "-": (0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00),
+    "=": (0x00, 0x00, 0x1F, 0x00, 0x1F, 0x00, 0x00),
     "_": (0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1F),
     " ": (0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00),
 }
+
+
+@dataclass(frozen=True)
+class Finding:
+    """Dual-audience geometric printability finding."""
+
+    rule: str
+    severity: str  # "fail" or "warn"
+    message: str
+    plain: str
+    value: Optional[float] = None
+    where: Optional[Tuple[float, float, float]] = None
+    object_name: Optional[str] = None
+
+    @property
+    def label(self) -> str:
+        return RULE_LABELS.get(self.rule, self.rule)
+
+    def to_dict(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {
+            "rule": self.rule,
+            "severity": self.severity,
+            "label": self.label,
+            "message": self.message,
+            "plain": self.plain,
+        }
+        if self.value is not None:
+            out["value"] = round(float(self.value), 3)
+        if self.where is not None:
+            out["where"] = [round(float(v), 2) for v in self.where]
+        if self.object_name is not None:
+            out["object_name"] = self.object_name
+        return out
 
 
 def sha256_file(path: Path) -> str:
@@ -266,6 +333,36 @@ def _parse_npz(path: Path) -> Tuple[List[Tuple[float, float, float]], List[Tuple
     return verts, faces, tri_colors
 
 
+def _weld_vertices(
+    verts: Sequence[Tuple[float, float, float]],
+    faces: Sequence[Tuple[int, int, int]],
+    decimals: int = 4,
+) -> Tuple[List[Tuple[float, float, float]], List[Tuple[int, int, int]]]:
+    """Quantize and weld coincident vertices and drop degenerate faces."""
+    pos_map: Dict[Tuple[float, float, float], int] = {}
+    welded_verts: List[Tuple[float, float, float]] = []
+    v_remap: List[int] = []
+    for x, y, z in verts:
+        key = (round(x, decimals), round(y, decimals), round(z, decimals))
+        idx = pos_map.get(key)
+        if idx is None:
+            idx = len(welded_verts)
+            pos_map[key] = idx
+            welded_verts.append((float(x), float(y), float(z)))
+        v_remap.append(idx)
+
+    welded_faces: List[Tuple[int, int, int]] = []
+    n_verts = len(v_remap)
+    for a, b, c in faces:
+        if a >= n_verts or b >= n_verts or c >= n_verts:
+            continue
+        ia, ib, ic = v_remap[a], v_remap[b], v_remap[c]
+        if ia == ib or ib == ic or ic == ia:
+            continue
+        welded_faces.append((ia, ib, ic))
+    return welded_verts, welded_faces
+
+
 def _check_part_manifold(
     verts: Sequence[Tuple[float, float, float]],
     faces: Sequence[Tuple[int, int, int]],
@@ -274,23 +371,9 @@ def _check_part_manifold(
     if len(faces) < 4:
         return {"is_watertight": False, "open_edges": len(faces) * 3, "non_manifold_edges": 0}
 
-    pos_map: Dict[Tuple[float, float, float], int] = {}
-    v_remap: List[int] = []
-    for x, y, z in verts:
-        key = (round(x, 4), round(y, 4), round(z, 4))
-        idx = pos_map.get(key)
-        if idx is None:
-            idx = len(pos_map)
-            pos_map[key] = idx
-        v_remap.append(idx)
-
+    _, welded_faces = _weld_vertices(verts, faces, decimals=4)
     edge_counts: Counter = Counter()
-    for a, b, c in faces:
-        if a >= len(v_remap) or b >= len(v_remap) or c >= len(v_remap):
-            continue
-        ia, ib, ic = v_remap[a], v_remap[b], v_remap[c]
-        if ia == ib or ib == ic or ic == ia:
-            continue
+    for ia, ib, ic in welded_faces:
         for u, v in ((ia, ib), (ib, ic), (ic, ia)):
             edge = (u, v) if u < v else (v, u)
             edge_counts[edge] += 1
@@ -302,6 +385,790 @@ def _check_part_manifold(
         "open_edges": open_edges,
         "non_manifold_edges": non_manifold_edges,
     }
+
+
+def _face_geom(
+    verts: Sequence[Tuple[float, float, float]],
+    faces: Sequence[Tuple[int, int, int]],
+) -> Tuple[List[Tuple[float, float, float]], List[float], List[Tuple[float, float, float]], float]:
+    """Compute per-face unit normals, areas, centroids, and signed volume (flipping normals if mesh is inverted)."""
+    normals: List[Tuple[float, float, float]] = []
+    areas: List[float] = []
+    centroids: List[Tuple[float, float, float]] = []
+    signed_vol6 = 0.0
+
+    for a, b, c in faces:
+        ax, ay, az = verts[a]
+        bx, by, bz = verts[b]
+        cx, cy, cz = verts[c]
+        ux, uy, uz = bx - ax, by - ay, bz - az
+        vx, vy, vz = cx - ax, cy - ay, cz - az
+        nx = uy * vz - uz * vy
+        ny = uz * vx - ux * vz
+        nz = ux * vy - uy * vx
+        mag = math.sqrt(nx * nx + ny * ny + nz * nz)
+        area = 0.5 * mag
+        if mag > 1e-12:
+            normals.append((nx / mag, ny / mag, nz / mag))
+        else:
+            normals.append((0.0, 0.0, 0.0))
+        areas.append(area)
+        centroids.append(((ax + bx + cx) / 3.0, (ay + by + cy) / 3.0, (az + bz + cz) / 3.0))
+        signed_vol6 += ax * (by * cz - bz * cy) + ay * (bz * cx - bx * cz) + az * (bx * cy - by * cx)
+
+    volume = signed_vol6 / 6.0
+    if volume < -1e-6:
+        normals = [(-nx, -ny, -nz) for nx, ny, nz in normals]
+        volume = -volume
+    return normals, areas, centroids, volume
+
+
+def _check_connected_solids(
+    verts: Sequence[Tuple[float, float, float]],
+    faces: Sequence[Tuple[int, int, int]],
+    object_name: str,
+    multi_part: bool = False,
+) -> List[Finding]:
+    """Detect disconnected shells within a mesh part."""
+    wverts, wfaces = _weld_vertices(verts, faces, decimals=4)
+    if not wfaces:
+        return []
+    vert_to_faces: Dict[int, List[int]] = defaultdict(list)
+    for fi, (a, b, c) in enumerate(wfaces):
+        vert_to_faces[a].append(fi)
+        vert_to_faces[b].append(fi)
+        vert_to_faces[c].append(fi)
+
+    visited = [False] * len(wfaces)
+    components: List[Tuple[float, int, Tuple[float, float, float]]] = []
+    for start in range(len(wfaces)):
+        if visited[start]:
+            continue
+        q = deque([start])
+        visited[start] = True
+        comp_faces: List[int] = []
+        while q:
+            fi = q.popleft()
+            comp_faces.append(fi)
+            for v in wfaces[fi]:
+                for nb in vert_to_faces[v]:
+                    if not visited[nb]:
+                        visited[nb] = True
+                        q.append(nb)
+        vol6 = 0.0
+        cx = cy = cz = 0.0
+        for fi in comp_faces:
+            a, b, c = wfaces[fi]
+            ax, ay, az = wverts[a]
+            bx, by, bz = wverts[b]
+            cx_v, cy_v, cz_v = wverts[c]
+            vol6 += ax * (by * cz_v - bz * cy_v) + ay * (bz * cx_v - bx * cz_v) + az * (bx * cy_v - by * cx_v)
+            cx += (ax + bx + cx_v) / 3.0
+            cy += (ay + by + cy_v) / 3.0
+            cz += (az + bz + cz_v) / 3.0
+        vol = vol6 / 6.0
+        # Negative-volume shells are internal sealed cavities, not separate solid pieces.
+        if vol >= -1e-3:
+            n_f = max(len(comp_faces), 1)
+            components.append((abs(vol), len(comp_faces), (cx / n_f, cy / n_f, cz / n_f)))
+
+    if len(components) <= 1:
+        return []
+    components.sort(key=lambda item: (-item[0], -item[1]))
+    largest_vol = components[0][0]
+    stray_vol, _, stray_center = components[-1]
+    severity = "warn" if multi_part else "fail"
+    return [
+        Finding(
+            rule="solids",
+            severity=severity,
+            message=(
+                f"Object {object_name} contains {len(components)} separate disconnected shells "
+                f"(largest {largest_vol:.1f}mm3, smallest {stray_vol:.1f}mm3). Overlap touching features so they union cleanly."
+            ),
+            plain=f"this came out as {len(components)} separate pieces instead of one solid part",
+            value=float(len(components)),
+            where=stray_center,
+            object_name=object_name,
+        )
+    ]
+
+
+def _check_build_volume(
+    size_mm: Sequence[float],
+    bed_mm: Tuple[float, float, float],
+    object_name: str,
+) -> List[Finding]:
+    """Check whether object extents fit inside the configured build volume (allowing 90-deg XY rotation)."""
+    sx, sy, sz = float(size_mm[0]), float(size_mm[1]), float(size_mm[2])
+    bx, by, bz = bed_mm
+    fits_xy = (sx <= bx + 1e-3 and sy <= by + 1e-3) or (sy <= bx + 1e-3 and sx <= by + 1e-3)
+    fits_z = sz <= bz + 1e-3
+    if fits_xy and fits_z:
+        return []
+    return [
+        Finding(
+            rule="build_volume",
+            severity="fail",
+            message=(
+                f"Object {object_name} ({sx:.1f} x {sy:.1f} x {sz:.1f}mm) exceeds the "
+                f"{bx:.0f} x {by:.0f} x {bz:.0f}mm build volume."
+            ),
+            plain=f"this part ({sx:.0f} x {sy:.0f} x {sz:.0f}mm) is too big for the print bed",
+            value=max(sx, sy, sz),
+            object_name=object_name,
+        )
+    ]
+
+
+def _check_overhang(
+    verts: Sequence[Tuple[float, float, float]],
+    faces: Sequence[Tuple[int, int, int]],
+    normals: Sequence[Tuple[float, float, float]],
+    areas: Sequence[float],
+    centroids: Sequence[Tuple[float, float, float]],
+    bed_z: float,
+    overhang_limit_deg: float,
+    object_name: str,
+) -> List[Finding]:
+    """Sum area of downward-facing triangles above the bed steeper than overhang_limit_deg."""
+    # Angle from horizontal is 90 - overhang_limit_deg; downward normal component -nz > cos(90 - limit) = sin(limit).
+    # Wait: a horizontal ceiling has nz = -1 (90 deg from vertical, 0 deg from horizontal).
+    # A 45 deg overhang has nz = -cos(45) = -0.707. Steeper (closer to flat) has -nz > cos(90 - limit) = sin(limit).
+    # Example: limit=45 -> threshold=cos(45)=0.707; limit=60 (more permissive, steeper allowed) -> threshold=sin(60)=0.866.
+    threshold = math.cos(math.radians(90.0 - overhang_limit_deg))
+    steep_area = 0.0
+    worst_area = -1.0
+    worst_center: Optional[Tuple[float, float, float]] = None
+
+    for fi, (a, b, c) in enumerate(faces):
+        downward = -normals[fi][2]
+        if downward <= threshold:
+            continue
+        max_z = max(verts[a][2], verts[b][2], verts[c][2])
+        if max_z <= bed_z + 0.05:
+            continue
+        area = areas[fi]
+        steep_area += area
+        if area > worst_area:
+            worst_area = area
+            worst_center = centroids[fi]
+
+    if steep_area < DEFAULT_OVERHANG_MIN_AREA_MM2:
+        return []
+    return [
+        Finding(
+            rule="overhang",
+            severity="warn",
+            message=(
+                f"Object {object_name} has {steep_area:.1f}mm2 facing downward steeper than "
+                f"{overhang_limit_deg:.0f} deg above the bed; add a 45-deg corbel, reorient, or enable supports."
+            ),
+            plain="parts of this overhang air and will need supports or a 45-degree sloped underside",
+            value=steep_area,
+            where=worst_center,
+            object_name=object_name,
+        )
+    ]
+
+
+def _ray_hits_triangle(
+    ox: float,
+    oy: float,
+    oz: float,
+    dx: float,
+    dy: float,
+    dz: float,
+    v0: Tuple[float, float, float],
+    v1: Tuple[float, float, float],
+    v2: Tuple[float, float, float],
+) -> Optional[float]:
+    """Moller-Trumbore ray-triangle intersection returning positive distance t or None."""
+    e1x, e1y, e1z = v1[0] - v0[0], v1[1] - v0[1], v1[2] - v0[2]
+    e2x, e2y, e2z = v2[0] - v0[0], v2[1] - v0[1], v2[2] - v0[2]
+    px = dy * e2z - dz * e2y
+    py = dz * e2x - dx * e2z
+    pz = dx * e2y - dy * e2x
+    det = e1x * px + e1y * py + e1z * pz
+    if abs(det) < 1e-12:
+        return None
+    inv_det = 1.0 / det
+    sx, sy, sz = ox - v0[0], oy - v0[1], oz - v0[2]
+    u = (sx * px + sy * py + sz * pz) * inv_det
+    if u < 0.0 or u > 1.0:
+        return None
+    qx = sy * e1z - sz * e1y
+    qy = sz * e1x - sx * e1z
+    qz = sx * e1y - sy * e1x
+    v = (dx * qx + dy * qy + dz * qz) * inv_det
+    if v < 0.0 or u + v > 1.0:
+        return None
+    t = (e2x * qx + e2y * qy + e2z * qz) * inv_det
+    return t if t > 0.0 else None
+
+
+def _check_floating_regions(
+    verts: Sequence[Tuple[float, float, float]],
+    faces: Sequence[Tuple[int, int, int]],
+    bed_z: float,
+    z_tolerance_mm: float,
+    object_name: str,
+) -> List[Finding]:
+    """Detect local Z-minimum plateaus starting strictly above the bed with only air underneath."""
+    wverts, wfaces = _weld_vertices(verts, faces, decimals=4)
+    if not wfaces:
+        return []
+    adj: Dict[int, set] = defaultdict(set)
+    for a, b, c in wfaces:
+        adj[a].add(b)
+        adj[a].add(c)
+        adj[b].add(a)
+        adj[b].add(c)
+        adj[c].add(a)
+        adj[c].add(b)
+
+    z_eps = 0.05
+    visited = [False] * len(wverts)
+    findings: List[Finding] = []
+    for start in range(len(wverts)):
+        if visited[start] or start not in adj:
+            continue
+        z0 = wverts[start][2]
+        if z0 <= bed_z + z_tolerance_mm:
+            continue
+        # BFS over flat-Z plateau at z0
+        plateau: List[int] = []
+        q = deque([start])
+        visited[start] = True
+        is_local_min = True
+        while q:
+            u = q.popleft()
+            plateau.append(u)
+            for nb in adj[u]:
+                z_nb = wverts[nb][2]
+                if z_nb < z0 - z_eps:
+                    is_local_min = False
+                elif abs(z_nb - z0) <= z_eps and not visited[nb]:
+                    visited[nb] = True
+                    q.append(nb)
+        if not is_local_min or not plateau:
+            continue
+        # Confirm it is genuinely floating in air (not sitting directly on a lower solid surface of the same part)
+        cx = sum(wverts[u][0] for u in plateau) / len(plateau)
+        cy = sum(wverts[u][1] for u in plateau) / len(plateau)
+        cz = sum(wverts[u][2] for u in plateau) / len(plateau)
+        # Cast downward ray from slightly below plateau; if a triangle is directly below within 0.25mm, skip
+        supported_directly = False
+        for a, b, c in wfaces:
+            v0, v1, v2 = wverts[a], wverts[b], wverts[c]
+            if min(v0[2], v1[2], v2[2]) > cz:
+                continue
+            if max(v0[0], v1[0], v2[0]) < cx - 1e-4 or min(v0[0], v1[0], v2[0]) > cx + 1e-4:
+                continue
+            if max(v0[1], v1[1], v2[1]) < cy - 1e-4 or min(v0[1], v1[1], v2[1]) > cy + 1e-4:
+                continue
+            hit = _ray_hits_triangle(cx, cy, cz - 0.02, 0.0, 0.0, -1.0, v0, v1, v2)
+            if hit is not None and hit < 0.25:
+                supported_directly = True
+                break
+        if supported_directly:
+            continue
+        findings.append(
+            Finding(
+                rule="floating",
+                severity="fail",
+                message=(
+                    f"Object {object_name} has a floating region starting in mid-air at Z={cz:.2f}mm "
+                    f"(above bed Z={bed_z:.2f}mm) with nothing underneath."
+                ),
+                plain=f"part of this starts in mid-air at {cz:.1f}mm above the bed with nothing under it",
+                value=cz - bed_z,
+                where=(cx, cy, cz),
+                object_name=object_name,
+            )
+        )
+        break  # Report the lowest/first floating island cleanly
+    return findings
+
+
+def _check_min_wall(
+    verts: Sequence[Tuple[float, float, float]],
+    faces: Sequence[Tuple[int, int, int]],
+    normals: Sequence[Tuple[float, float, float]],
+    areas: Sequence[float],
+    centroids: Sequence[Tuple[float, float, float]],
+    min_wall_mm: float,
+    object_name: str,
+) -> List[Finding]:
+    """Cast inward-normal rays from face centroids against opposing near-parallel faces using a 3D spatial grid."""
+    if min_wall_mm <= 0.0 or not faces:
+        return []
+
+    cell = max(2.0, 2.0 * min_wall_mm)
+    inv_cell = 1.0 / cell
+    grid: Dict[Tuple[int, int, int], List[int]] = defaultdict(list)
+    large_faces: List[int] = []
+    valid_probes: List[int] = []
+
+    for fi, (a, b, c) in enumerate(faces):
+        if areas[fi] <= 1e-6:
+            continue
+        valid_probes.append(fi)
+        v0, v1, v2 = verts[a], verts[b], verts[c]
+        ix0 = int(math.floor((min(v0[0], v1[0], v2[0]) - min_wall_mm) * inv_cell))
+        iy0 = int(math.floor((min(v0[1], v1[1], v2[1]) - min_wall_mm) * inv_cell))
+        iz0 = int(math.floor((min(v0[2], v1[2], v2[2]) - min_wall_mm) * inv_cell))
+        ix1 = int(math.floor((max(v0[0], v1[0], v2[0]) + min_wall_mm) * inv_cell))
+        iy1 = int(math.floor((max(v0[1], v1[1], v2[1]) + min_wall_mm) * inv_cell))
+        iz1 = int(math.floor((max(v0[2], v1[2], v2[2]) + min_wall_mm) * inv_cell))
+        span = (ix1 - ix0 + 1) * (iy1 - iy0 + 1) * (iz1 - iz0 + 1)
+        if span > 256:
+            large_faces.append(fi)
+        else:
+            for gx in range(ix0, ix1 + 1):
+                for gy in range(iy0, iy1 + 1):
+                    for gz in range(iz0, iz1 + 1):
+                        grid[(gx, gy, gz)].append(fi)
+
+    if len(valid_probes) > DEFAULT_WALL_PROBES:
+        rng = random.Random(0)
+        valid_probes = rng.sample(valid_probes, DEFAULT_WALL_PROBES)
+
+    min_hit_floor = min_wall_mm * 0.01
+    limit = min_wall_mm * 0.95 - 1e-3
+    thinnest = math.inf
+    worst_where: Optional[Tuple[float, float, float]] = None
+
+    for pi in valid_probes:
+        ox, oy, oz = centroids[pi]
+        nx, ny, nz = normals[pi]
+        dx, dy, dz = -nx, -ny, -nz
+        key = (
+            int(math.floor(ox * inv_cell)),
+            int(math.floor(oy * inv_cell)),
+            int(math.floor(oz * inv_cell)),
+        )
+        candidates = grid.get(key)
+        if not candidates and not large_faces:
+            continue
+        for fi in (candidates or ()) if not large_faces else (*(candidates or ()), *large_faces):
+            if fi == pi:
+                continue
+            fn = normals[fi]
+            # Opposing near-parallel wall: outward normal of opposite wall points along inward ray.
+            if fn[0] * dx + fn[1] * dy + fn[2] * dz <= 0.90:
+                continue
+            a, b, c = faces[fi]
+            dist = _ray_hits_triangle(ox, oy, oz, dx, dy, dz, verts[a], verts[b], verts[c])
+            if dist is not None and min_hit_floor < dist < thinnest:
+                thinnest = dist
+                worst_where = (ox, oy, oz)
+
+    if thinnest >= limit:
+        return []
+    return [
+        Finding(
+            rule="min_wall",
+            severity="warn",
+            message=(
+                f"Object {object_name} has a {thinnest:.2f}mm wall section, under the {min_wall_mm:.2f}mm "
+                f"minimum reliable wall thickness for this nozzle."
+            ),
+            plain=f"a wall is only {thinnest:.2f}mm thick and may print weak or leave gaps",
+            value=thinnest,
+            where=worst_where,
+            object_name=object_name,
+        )
+    ]
+
+
+def _check_hole_ceiling(
+    verts: Sequence[Tuple[float, float, float]],
+    faces: Sequence[Tuple[int, int, int]],
+    bed_z: float,
+    object_name: str,
+) -> List[Finding]:
+    """Detect flat downward ceilings above the bed containing an inner hole opening upward (prints rim on air)."""
+    wverts, wfaces = _weld_vertices(verts, faces, decimals=4)
+    if not wfaces:
+        return []
+    normals, _, _, _ = _face_geom(wverts, wfaces)
+
+    # Map undirected edge -> incident faces across the whole mesh
+    all_edge_faces: Dict[Tuple[int, int], List[int]] = defaultdict(list)
+    down_faces: List[int] = []
+    for fi, (a, b, c) in enumerate(wfaces):
+        for u, v in ((a, b), (b, c), (c, a)):
+            all_edge_faces[(u, v) if u < v else (v, u)].append(fi)
+        if normals[fi][2] < -0.97:
+            z_min = min(wverts[a][2], wverts[b][2], wverts[c][2])
+            z_max = max(wverts[a][2], wverts[b][2], wverts[c][2])
+            if z_min > bed_z + 0.05 and (z_max - z_min) <= 0.05:
+                down_faces.append(fi)
+
+    if not down_faces:
+        return []
+
+    down_set = set(down_faces)
+    visited: set = set()
+    findings: List[Finding] = []
+
+    for start in down_faces:
+        if start in visited:
+            continue
+        z_plane = wverts[wfaces[start][0]][2]
+        patch: List[int] = []
+        q = deque([start])
+        visited.add(start)
+        while q:
+            fi = q.popleft()
+            patch.append(fi)
+            a, b, c = wfaces[fi]
+            for u, v in ((a, b), (b, c), (c, a)):
+                e = (u, v) if u < v else (v, u)
+                for nb in all_edge_faces[e]:
+                    if nb in down_set and nb not in visited:
+                        if abs(wverts[wfaces[nb][0]][2] - z_plane) <= 0.05:
+                            visited.add(nb)
+                            q.append(nb)
+
+        # Boundary edges of this flat downward patch
+        patch_set = set(patch)
+        patch_edge_count: Counter = Counter()
+        for fi in patch:
+            a, b, c = wfaces[fi]
+            for u, v in ((a, b), (b, c), (c, a)):
+                patch_edge_count[(u, v) if u < v else (v, u)] += 1
+        boundary_edges = [e for e, cnt in patch_edge_count.items() if cnt == 1]
+        if len(boundary_edges) < 6:
+            continue
+
+        # Connected components of boundary edges -> loops
+        b_adj: Dict[int, List[Tuple[int, Tuple[int, int]]]] = defaultdict(list)
+        for e in boundary_edges:
+            u, v = e
+            b_adj[u].append((v, e))
+            b_adj[v].append((u, e))
+
+        seen_v: set = set()
+        loops: List[Tuple[float, List[int], List[Tuple[int, int]]]] = []
+        for v_start in list(b_adj.keys()):
+            if v_start in seen_v:
+                continue
+            lv: List[int] = []
+            le: set = set()
+            lq = deque([v_start])
+            seen_v.add(v_start)
+            while lq:
+                u = lq.popleft()
+                lv.append(u)
+                for nb, e in b_adj[u]:
+                    le.add(e)
+                    if nb not in seen_v:
+                        seen_v.add(nb)
+                        lq.append(nb)
+            xs = [wverts[u][0] for u in lv]
+            ys = [wverts[u][1] for u in lv]
+            span = max(max(xs) - min(xs), max(ys) - min(ys))
+            loops.append((span, lv, list(le)))
+
+        if len(loops) < 2:
+            continue
+        loops.sort(key=lambda item: -item[0])
+
+        # Inspect inner loops (all loops smaller than the outer boundary loop)
+        for span, lv, le in loops[1:]:
+            if span < 0.5:
+                continue
+            up_neighbors = 0
+            down_neighbors = 0
+            for e in le:
+                for fi in all_edge_faces[e]:
+                    if fi in patch_set:
+                        continue
+                    a, b, c = wfaces[fi]
+                    zs = (wverts[a][2], wverts[b][2], wverts[c][2])
+                    if max(zs) > z_plane + 0.05:
+                        up_neighbors += 1
+                    if min(zs) < z_plane - 0.05:
+                        down_neighbors += 1
+            # A hole rising up through the ceiling has wall faces going UP (+Z), not a pillar going DOWN (-Z).
+            if up_neighbors > 0 and down_neighbors == 0:
+                cx = sum(wverts[u][0] for u in lv) / len(lv)
+                cy = sum(wverts[u][1] for u in lv) / len(lv)
+                findings.append(
+                    Finding(
+                        rule="hole_ceiling",
+                        severity="warn",
+                        message=(
+                            f"Object {object_name} has a {span:.1f}mm hole starting on a bridged ceiling "
+                            f"at Z={z_plane:.2f}mm; use 2 sacrificial bridge layers (counterbore steps) so the rim does not print on air."
+                        ),
+                        plain=f"a {span:.1f}mm hole starts in mid-air over an open pocket underneath it",
+                        value=span,
+                        where=(cx, cy, z_plane),
+                        object_name=object_name,
+                    )
+                )
+    return findings
+
+
+def _convex_hull_2d(points: Sequence[Tuple[float, float]]) -> List[Tuple[float, float]]:
+    """Monotone chain 2D convex hull returning vertices in CCW order."""
+    pts = sorted(set((round(p[0], 4), round(p[1], 4)) for p in points))
+    if len(pts) <= 2:
+        return pts
+
+    def cross(o: Tuple[float, float], a: Tuple[float, float], b: Tuple[float, float]) -> float:
+        return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+
+    lower: List[Tuple[float, float]] = []
+    for p in pts:
+        while len(lower) >= 2 and cross(lower[-2], lower[-1], p) <= 0.0:
+            lower.pop()
+        lower.append(p)
+    upper: List[Tuple[float, float]] = []
+    for p in reversed(pts):
+        while len(upper) >= 2 and cross(upper[-2], upper[-1], p) <= 0.0:
+            upper.pop()
+        upper.append(p)
+    return lower[:-1] + upper[:-1]
+
+
+def _point_outside_ccw_hull(px: float, py: float, hull: Sequence[Tuple[float, float]], tol: float = 1.0) -> bool:
+    """Return True if (px, py) lies strictly outside a CCW convex polygon by more than tol mm."""
+    n = len(hull)
+    if n < 3:
+        return False
+    for i in range(n):
+        x1, y1 = hull[i]
+        x2, y2 = hull[(i + 1) % n]
+        ex, ey = x2 - x1, y2 - y1
+        elen = math.hypot(ex, ey) or 1.0
+        # Signed distance to the left (inside) of directed edge (x1,y1)->(x2,y2)
+        signed = (ex * (py - y1) - ey * (px - x1)) / elen
+        if signed < -tol:
+            return True
+    return False
+
+
+def _check_warp_and_stability(
+    verts: Sequence[Tuple[float, float, float]],
+    faces: Sequence[Tuple[int, int, int]],
+    normals: Sequence[Tuple[float, float, float]],
+    areas: Sequence[float],
+    centroids: Sequence[Tuple[float, float, float]],
+    bed_z: float,
+    z_max: float,
+    material: str,
+    object_name: str,
+) -> List[Finding]:
+    """Check large first-layer warp risk and bed-contact tipping stability."""
+    findings: List[Finding] = []
+    bed_area = 0.0
+    bed_pts: List[Tuple[float, float]] = []
+
+    for fi, (a, b, c) in enumerate(faces):
+        v0, v1, v2 = verts[a], verts[b], verts[c]
+        if max(v0[2], v1[2], v2[2]) <= bed_z + 0.05 and normals[fi][2] < -0.5:
+            bed_area += areas[fi]
+            bed_pts.append((v0[0], v0[1]))
+            bed_pts.append((v1[0], v1[1]))
+            bed_pts.append((v2[0], v2[1]))
+
+    if not bed_pts:
+        for x, y, z in verts:
+            if z <= bed_z + 0.10:
+                bed_pts.append((x, y))
+
+    mat_key = material.lower().strip()
+    shrink = MATERIAL_SHRINK_FACTOR.get(mat_key, 1.0)
+    warp_limit = DEFAULT_WARP_AREA_PLA_MM2 / shrink
+    if bed_area > warp_limit:
+        bx_min = min(p[0] for p in bed_pts) if bed_pts else 0.0
+        by_min = min(p[1] for p in bed_pts) if bed_pts else 0.0
+        findings.append(
+            Finding(
+                rule="warp_risk",
+                severity="warn",
+                message=(
+                    f"Object {object_name} has {bed_area:.0f}mm2 on the bed in {mat_key.upper()} "
+                    f"(limit {warp_limit:.0f}mm2); round vertical corners >= 8mm, rib the floor, or add a 5mm outer brim."
+                ),
+                plain=f"large {bed_area:.0f}mm2 base can peel its corners while cooling; add a brim or rounded corners",
+                value=bed_area,
+                where=(bx_min, by_min, bed_z),
+                object_name=object_name,
+            )
+        )
+
+    height = z_max - bed_z
+    if bed_pts and height > 1.0:
+        total_area = sum(areas) or 1.0
+        com_x = sum(centroids[i][0] * areas[i] for i in range(len(faces))) / total_area
+        com_y = sum(centroids[i][1] * areas[i] for i in range(len(faces))) / total_area
+        hull = _convex_hull_2d(bed_pts)
+        bxs = [p[0] for p in bed_pts]
+        bys = [p[1] for p in bed_pts]
+        min_base = min(max(bxs) - min(bxs), max(bys) - min(bys))
+        aspect = height / max(min_base, 0.5)
+
+        if len(hull) >= 3 and _point_outside_ccw_hull(com_x, com_y, hull, tol=1.0):
+            findings.append(
+                Finding(
+                    rule="stability",
+                    severity="warn",
+                    message=(
+                        f"Object {object_name} center of mass ({com_x:.1f}, {com_y:.1f}) overhangs its bed-contact "
+                        f"footprint; add a brim, reorient, or add breakaway support fins."
+                    ),
+                    plain="this part is unbalanced on the bed and may tip over while printing",
+                    value=aspect,
+                    where=(com_x, com_y, bed_z),
+                    object_name=object_name,
+                )
+            )
+        elif height > 40.0 and aspect > 10.0:
+            findings.append(
+                Finding(
+                    rule="stability",
+                    severity="warn",
+                    message=(
+                        f"Object {object_name} stands {height:.1f}mm tall on a {min_base:.1f}mm base span "
+                        f"(aspect {aspect:.1f}:1 > 10:1); add an outer brim or lay flat."
+                    ),
+                    plain=f"this part is very tall ({height:.0f}mm) for its narrow base ({min_base:.1f}mm) and may tip over",
+                    value=aspect,
+                    where=(com_x, com_y, z_max),
+                    object_name=object_name,
+                )
+            )
+    return findings
+
+
+def _check_skinny_pins(
+    verts: Sequence[Tuple[float, float, float]],
+    faces: Sequence[Tuple[int, int, int]],
+    bed_z: float,
+    z_max: float,
+    object_name: str,
+) -> List[Finding]:
+    """Detect tall slender free-standing vertical pins (< 5mm diameter and height > 2 * diameter)."""
+    height = z_max - bed_z
+    if height < 6.0 or not faces:
+        return []
+
+    n_slices = 14
+    step = height / (n_slices + 1)
+    # Track candidate small cross-section clusters across consecutive Z slices
+    tracks: List[Dict[str, Any]] = []
+
+    for si in range(1, n_slices + 1):
+        z_cut = bed_z + si * step
+        # Collect midpoint XY of triangle edges crossing z_cut
+        segs: List[Tuple[Tuple[float, float], Tuple[float, float]]] = []
+        for a, b, c in faces:
+            va, vb, vc = verts[a], verts[b], verts[c]
+            zmin = min(va[2], vb[2], vc[2])
+            zmax = max(va[2], vb[2], vc[2])
+            if not (zmin < z_cut < zmax):
+                continue
+            pts: List[Tuple[float, float]] = []
+            for p, q in ((va, vb), (vb, vc), (vc, va)):
+                if (p[2] < z_cut <= q[2]) or (q[2] < z_cut <= p[2]):
+                    dz = q[2] - p[2]
+                    if abs(dz) > 1e-12:
+                        t = (z_cut - p[2]) / dz
+                        pts.append((p[0] + t * (q[0] - p[0]), p[1] + t * (q[1] - p[1])))
+            if len(pts) >= 2:
+                segs.append((pts[0], pts[1]))
+
+        if not segs:
+            continue
+
+        # Connected components of segments via quantized endpoints
+        node_adj: Dict[Tuple[int, int], List[Tuple[int, int]]] = defaultdict(list)
+        node_xy: Dict[Tuple[int, int], Tuple[float, float]] = {}
+        for p, q in segs:
+            kp = (int(round(p[0] * 100)), int(round(p[1] * 100)))
+            kq = (int(round(q[0] * 100)), int(round(q[1] * 100)))
+            node_xy[kp] = p
+            node_xy[kq] = q
+            node_adj[kp].append(kq)
+            node_adj[kq].append(kp)
+
+        seen: set = set()
+        small_loops: List[Tuple[float, float, float]] = []
+        for nk in node_adj:
+            if nk in seen:
+                continue
+            q = deque([nk])
+            seen.add(nk)
+            xs: List[float] = []
+            ys: List[float] = []
+            while q:
+                u = q.popleft()
+                ux, uy = node_xy[u]
+                xs.append(ux)
+                ys.append(uy)
+                for nb in node_adj[u]:
+                    if nb not in seen:
+                        seen.add(nb)
+                        q.append(nb)
+            dx = max(xs) - min(xs)
+            dy = max(ys) - min(ys)
+            dia = max(dx, dy)
+            if 0.4 < dia < 5.0 and min(dx, dy) > 0.3:
+                small_loops.append(((min(xs) + max(xs)) * 0.5, (min(ys) + max(ys)) * 0.5, dia))
+
+        for cx, cy, dia in small_loops:
+            matched = None
+            for tr in tracks:
+                if tr["last_slice"] == si - 1 and math.hypot(tr["cx"] - cx, tr["cy"] - cy) < max(2.5, dia):
+                    matched = tr
+                    break
+            if matched is not None:
+                matched["cx"] = cx
+                matched["cy"] = cy
+                matched["max_dia"] = max(matched["max_dia"], dia)
+                matched["z_top"] = z_cut
+                matched["last_slice"] = si
+                matched["count"] += 1
+            else:
+                tracks.append(
+                    {
+                        "cx": cx,
+                        "cy": cy,
+                        "max_dia": dia,
+                        "z_bot": z_cut,
+                        "z_top": z_cut,
+                        "last_slice": si,
+                        "count": 1,
+                    }
+                )
+
+    for tr in tracks:
+        if tr["count"] < 2:
+            continue
+        # Account for half-step above and below observed slices
+        pin_h = (tr["z_top"] - tr["z_bot"]) + step
+        dia = tr["max_dia"]
+        if dia < 5.0 and pin_h > 2.0 * dia and pin_h >= 6.0:
+            return [
+                Finding(
+                    rule="pin",
+                    severity="warn",
+                    message=(
+                        f"Object {object_name} has a slender vertical pin (~{dia:.1f}mm across, ~{pin_h:.1f}mm tall); "
+                        f"pins under 5mm are hollow perimeter tubes that snap at the base. Thicken >= 5mm or use a steel dowel."
+                    ),
+                    plain=f"a skinny vertical pin ({dia:.1f}mm wide, {pin_h:.0f}mm tall) is likely to snap off",
+                    value=dia,
+                    where=(tr["cx"], tr["cy"], tr["z_top"]),
+                    object_name=object_name,
+                )
+            ]
+    return []
 
 
 def _parse_model_objects(
@@ -548,7 +1415,6 @@ def _load_scene(path: Path) -> Dict[str, Any]:
         if tri_colors is not None:
             if len(tri_colors) != len(faces):
                 raise ValueError(f"tri_colors length ({len(tri_colors)}) does not match faces length ({len(faces)})")
-            # Match bambu_3mf_pack._mesh_to_xml_object: 0-based tri_colors (0..3) map to AMS slots 1..4.
             slots: List[int] = []
             for c in tri_colors:
                 slot = int(c) + 1
@@ -592,7 +1458,7 @@ def _write_rgb_png(out_path: Path, width: int, height: int, rgb: bytearray) -> N
     row_stride = width * 3
     raw_rows = bytearray()
     for y in range(height):
-        raw_rows.append(0)  # filter type 0 (None)
+        raw_rows.append(0)
         start = y * row_stride
         raw_rows.extend(rgb[start : start + row_stride])
     ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
@@ -627,18 +1493,65 @@ def _draw_text(buf: bytearray, width: int, height: int, x0: int, y0: int, text: 
         cursor_x += 6
 
 
-def _fill_triangle(
+def _clip_triangle_plane(
+    v0: Tuple[float, float, float],
+    v1: Tuple[float, float, float],
+    v2: Tuple[float, float, float],
+    axis_idx: int,
+    cut_pos: float,
+) -> List[Tuple[Tuple[float, float, float], Tuple[float, float, float], Tuple[float, float, float]]]:
+    """Clip triangle to half-space coord[axis_idx] <= cut_pos."""
+    pts = [v0, v1, v2]
+    inside = [p for p in pts if p[axis_idx] <= cut_pos + 1e-6]
+    outside = [p for p in pts if p[axis_idx] > cut_pos + 1e-6]
+    if len(inside) == 3:
+        return [(v0, v1, v2)]
+    if len(inside) == 0:
+        return []
+
+    def interp(a: Tuple[float, float, float], b: Tuple[float, float, float]) -> Tuple[float, float, float]:
+        denom = b[axis_idx] - a[axis_idx]
+        t = (cut_pos - a[axis_idx]) / denom if abs(denom) > 1e-12 else 0.0
+        return (a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1]), a[2] + t * (b[2] - a[2]))
+
+    if len(inside) == 1:
+        a = inside[0]
+        b, c = outside[0], outside[1]
+        return [(a, interp(a, b), interp(a, c))]
+
+    # Two vertices inside, one outside -> split quad into 2 triangles
+    a, b = inside[0], inside[1]
+    c = outside[0]
+    ac = interp(a, c)
+    bc = interp(b, c)
+    return [(a, b, bc), (a, bc, ac)]
+
+
+def _parse_cut_spec(cut_spec: Optional[str]) -> Optional[Tuple[int, float, str]]:
+    if not cut_spec:
+        return None
+    if "=" not in cut_spec:
+        raise ValueError(f"Invalid --cut {cut_spec!r}; expected AXIS=MM such as 'z=5.0' or 'x=0'")
+    axis_str, val_str = cut_spec.split("=", 1)
+    axis_str = axis_str.strip().lower()
+    if axis_str not in ("x", "y", "z"):
+        raise ValueError(f"Invalid --cut axis {axis_str!r}; expected x, y, or z")
+    return ("xyz".index(axis_str), float(val_str.strip()), f"{axis_str.upper()}={float(val_str.strip()):g}")
+
+
+def _fill_triangle_zbuf(
     buf: bytearray,
+    zbuf: List[float],
     width: int,
     height: int,
-    p0: Tuple[float, float],
-    p1: Tuple[float, float],
-    p2: Tuple[float, float],
+    p0: Tuple[float, float, float],
+    p1: Tuple[float, float, float],
+    p2: Tuple[float, float, float],
     rgb: Tuple[int, int, int],
 ) -> None:
-    """Rasterize a filled 2D triangle into an RGB bytearray using scanline spans."""
+    """Rasterize a 2D-projected triangle (x, y, depth) into RGB + z-buffer (larger depth is closer)."""
     pts = sorted((p0, p1, p2), key=lambda p: p[1])
-    (x0, y0), (x1, y1), (x2, y2) = pts
+    (x0, y0, z0), (x1, y1, z1), (x2, y2, z2) = pts
     if y2 - y0 < 0.25:
         return
 
@@ -655,21 +1568,146 @@ def _fill_triangle(
     for y in range(y_start, y_end + 1):
         t_long = (y - y0) / dy_total
         xa = x0 + (x2 - x0) * t_long
+        za = z0 + (z2 - z0) * t_long
         if y < y1 and dy_top > 1e-6:
-            xb = x0 + (x1 - x0) * ((y - y0) / dy_top)
+            t_s = (y - y0) / dy_top
+            xb = x0 + (x1 - x0) * t_s
+            zb = z0 + (z1 - z0) * t_s
         elif dy_bot > 1e-6:
-            xb = x1 + (x2 - x1) * ((y - y1) / dy_bot)
+            t_s = (y - y1) / dy_bot
+            xb = x1 + (x2 - x1) * t_s
+            zb = z1 + (z2 - z1) * t_s
         else:
-            xb = x1
+            xb, zb = x1, z1
 
         if xa > xb:
             xa, xb = xb, xa
+            za, zb = zb, za
         xs = max(0, int(math.ceil(xa)))
         xe = min(width - 1, int(math.floor(xb)))
         if xs <= xe:
-            span_len = xe - xs + 1
-            off = (y * width + xs) * 3
-            buf[off : off + span_len * 3] = bytes((r, g, b)) * span_len
+            dx = xb - xa
+            dz = (zb - za) / dx if dx > 1e-6 else 0.0
+            row_base = y * width
+            for x in range(xs, xe + 1):
+                z = za + (x - xa) * dz if dx > 1e-6 else za
+                idx = row_base + x
+                if z > zbuf[idx]:
+                    zbuf[idx] = z
+                    off = idx * 3
+                    buf[off] = r
+                    buf[off + 1] = g
+                    buf[off + 2] = b
+
+
+def _draw_line_zbuf(
+    buf: bytearray,
+    zbuf: List[float],
+    width: int,
+    height: int,
+    p0: Tuple[float, float, float],
+    p1: Tuple[float, float, float],
+    rgb: Tuple[int, int, int],
+    depth_bias: float = 0.8,
+) -> None:
+    """Draw a depth-tested 1px crease line over the z-buffer."""
+    x0, y0, z0 = p0
+    x1, y1, z1 = p1
+    steps = int(max(abs(x1 - x0), abs(y1 - y0)))
+    if steps < 1:
+        return
+    r, g, b = rgb
+    inv = 1.0 / steps
+    for i in range(steps + 1):
+        t = i * inv
+        px = int(round(x0 + (x1 - x0) * t))
+        py = int(round(y0 + (y1 - y0) * t))
+        if 0 <= px < width and 0 <= py < height:
+            idx = py * width + px
+            z = z0 + (z1 - z0) * t + depth_bias
+            if z >= zbuf[idx]:
+                off = idx * 3
+                buf[off] = r
+                buf[off + 1] = g
+                buf[off + 2] = b
+
+
+def _extract_crease_edges(
+    centered: Sequence[
+        Tuple[
+            Tuple[float, float, float],
+            Tuple[float, float, float],
+            Tuple[float, float, float],
+            Tuple[float, float, float],
+            Tuple[int, int, int],
+        ]
+    ],
+    angle_deg: float = 25.0,
+    max_edges: int = 8000,
+) -> List[Tuple[Tuple[float, float, float], Tuple[float, float, float]]]:
+    """Find sharp dihedral crease edges (> angle_deg) for visual edge clarity."""
+    if len(centered) > 40000:
+        return []
+    cos_thresh = math.cos(math.radians(angle_deg))
+    edge_map: Dict[Tuple[Tuple[int, int, int], Tuple[int, int, int]], List[Tuple[Tuple[float, float, float], Tuple[float, float, float], Tuple[float, float, float]]]] = defaultdict(list)
+
+    def qk(p: Tuple[float, float, float]) -> Tuple[int, int, int]:
+        return (int(round(p[0] * 1000)), int(round(p[1] * 1000)), int(round(p[2] * 1000)))
+
+    for p0, p1, p2, nrm, _ in centered:
+        q0, q1, q2 = qk(p0), qk(p1), qk(p2)
+        for a, b, qa, qb in ((p0, p1, q0, q1), (p1, p2, q1, q2), (p2, p0, q2, q0)):
+            key = (qa, qb) if qa < qb else (qb, qa)
+            edge_map[key].append((a, b, nrm))
+
+    creases: List[Tuple[Tuple[float, float, float], Tuple[float, float, float]]] = []
+    for entries in edge_map.values():
+        if len(entries) == 1:
+            creases.append((entries[0][0], entries[0][1]))
+        elif len(entries) >= 2:
+            n0 = entries[0][2]
+            n1 = entries[1][2]
+            dot = n0[0] * n1[0] + n0[1] * n1[1] + n0[2] * n1[2]
+            if dot < cos_thresh:
+                creases.append((entries[0][0], entries[0][1]))
+        if len(creases) >= max_edges:
+            break
+    return creases
+
+
+def _view_preset_list(views_mode: str) -> Tuple[List[Tuple[str, float, float]], int]:
+    """Return ([(label, az_deg, el_deg), ...], cols) for the requested view preset."""
+    if views_mode == "operator":
+        return (
+            [
+                ("ISO FRONT-L", -38.0, -24.0),
+                ("ISO BACK-R", 142.0, -24.0),
+                ("TOP PLAN", 0.0, -89.5),
+                ("UNDERSIDE", -38.0, 28.0),
+            ],
+            2,
+        )
+    if views_mode == "full":
+        return (
+            [
+                ("FRONT", 0.0, -14.0),
+                ("3/4 LEFT", -38.0, -18.0),
+                ("3/4 RIGHT", 38.0, -18.0),
+                ("REAR", 180.0, -14.0),
+                ("TOP PLAN", 0.0, -89.5),
+                ("UNDERSIDE", -38.0, 28.0),
+            ],
+            3,
+        )
+    return (
+        [
+            ("FRONT", 0.0, -14.0),
+            ("3/4 LEFT", -38.0, -18.0),
+            ("3/4 RIGHT", 38.0, -18.0),
+            ("REAR", 180.0, -14.0),
+        ],
+        2,
+    )
 
 
 def _render_turnaround_png(
@@ -677,9 +1715,11 @@ def _render_turnaround_png(
     out_png: Path,
     title: str,
     panel_size: int = 240,
+    views_mode: str = "turnaround",
+    cut: Optional[Tuple[int, float, str]] = None,
 ) -> Tuple[bool, Optional[str]]:
-    """Render a 4-angle colored turnaround PNG (Front, 3/4 Left, 3/4 Right, Rear) preserving all triangles."""
-    tris: List[Tuple[Tuple[float, float, float], Tuple[float, float, float], Tuple[float, float, float], Tuple[int, int, int]]] = []
+    """Render multi-angle colored PNG with z-buffer, crease edge strokes, and optional cross-section cut."""
+    raw_tris: List[Tuple[Tuple[float, float, float], Tuple[float, float, float], Tuple[float, float, float], Tuple[int, int, int]]] = []
     palette: Dict[int, Tuple[int, int, int]] = scene["palette"]
 
     for obj in scene["objects"]:
@@ -692,14 +1732,14 @@ def _render_turnaround_png(
                     continue
                 slot = tri_slots[idx] if idx < len(tri_slots) else 1
                 rgb = palette.get(slot, DEFAULT_SLOT_RGB.get(slot, (180, 180, 180)))
-                tris.append((verts[a], verts[b], verts[c], rgb))
+                raw_tris.append((verts[a], verts[b], verts[c], rgb))
 
-    if not tris:
+    if not raw_tris:
         return False, "No triangles available to render."
 
     min_x = min_y = min_z = math.inf
     max_x = max_y = max_z = -math.inf
-    for v0, v1, v2, _ in tris:
+    for v0, v1, v2, _ in raw_tris:
         for x, y, z in (v0, v1, v2):
             if x < min_x: min_x = x
             if x > max_x: max_x = x
@@ -707,6 +1747,17 @@ def _render_turnaround_png(
             if y > max_y: max_y = y
             if z < min_z: min_z = z
             if z > max_z: max_z = z
+
+    tris = raw_tris
+    if cut is not None:
+        axis_idx, cut_pos, _ = cut
+        clipped: List[Tuple[Tuple[float, float, float], Tuple[float, float, float], Tuple[float, float, float], Tuple[int, int, int]]] = []
+        for v0, v1, v2, rgb in raw_tris:
+            for c0, c1, c2 in _clip_triangle_plane(v0, v1, v2, axis_idx, cut_pos):
+                clipped.append((c0, c1, c2, rgb))
+        if not clipped:
+            return False, f"Cross-section cut {cut[2]} clipped all triangles."
+        tris = clipped
 
     cx0 = (min_x + max_x) * 0.5
     cy0 = (min_y + max_y) * 0.5
@@ -724,23 +1775,22 @@ def _render_turnaround_png(
         nlen = math.sqrt(nx * nx + ny * ny + nz * nz) or 1.0
         centered.append((p0, p1, p2, (nx / nlen, ny / nlen, nz / nlen), rgb))
 
+    creases = _extract_crease_edges(centered)
+    views, cols = _view_preset_list(views_mode)
+    rows = (len(views) + cols - 1) // cols
+
     margin = 12
     header_h = 26
-    canvas_w = panel_size * 2 + margin * 3
-    canvas_h = panel_size * 2 + margin * 3 + header_h
+    canvas_w = panel_size * cols + margin * (cols + 1)
+    canvas_h = panel_size * rows + margin * (rows + 1) + header_h
     canvas = bytearray(bytes((24, 27, 32)) * (canvas_w * canvas_h))
-    _draw_text(canvas, canvas_w, canvas_h, margin, 9, f"CAD PREVIEW: {title[:42]}", (235, 240, 248))
+    header_label = f"CAD PREVIEW: {title[:36]}" + (f" [CUT {cut[2]}]" if cut else "")
+    _draw_text(canvas, canvas_w, canvas_h, margin, 9, header_label, (235, 240, 248))
 
     lx, ly, lz = 0.35, -0.55, 0.76
     ll = math.sqrt(lx * lx + ly * ly + lz * lz)
     lx, ly, lz = lx / ll, ly / ll, lz / ll
 
-    views = [
-        ("FRONT", 0.0, -14.0),
-        ("3/4 LEFT", -38.0, -18.0),
-        ("3/4 RIGHT", 38.0, -18.0),
-        ("REAR", 180.0, -14.0),
-    ]
     scale = (panel_size * 0.76) / extent
     pcx = panel_size * 0.5
     pcy = panel_size * 0.52
@@ -748,42 +1798,91 @@ def _render_turnaround_png(
     for idx, (label, az_deg, el_deg) in enumerate(views):
         az = math.radians(az_deg)
         el = math.radians(el_deg)
-        cz, sz = math.cos(az), math.sin(az)
+        cz_a, sz_a = math.cos(az), math.sin(az)
         ce, se = math.cos(el), math.sin(el)
 
         def rot_pt(pt: Tuple[float, float, float]) -> Tuple[float, float, float]:
             x, y, z = pt
-            rx = x * cz + y * sz
-            ry = -x * sz + y * cz
+            rx = x * cz_a + y * sz_a
+            ry = -x * sz_a + y * cz_a
             ry2 = ry * ce + z * se
             rz2 = -ry * se + z * ce
             return rx, ry2, rz2
 
         panel = bytearray(bytes((36, 40, 48)) * (panel_size * panel_size))
-        projected: List[Tuple[float, Tuple[float, float], Tuple[float, float], Tuple[float, float], Tuple[int, int, int]]] = []
+        zbuf = [-math.inf] * (panel_size * panel_size)
+
+        # Subtle ground shadow ellipse for elevated views (el < 0)
+        if el_deg < -5.0 and el_deg > -80.0:
+            bed_rel_z = min_z - cz0
+            ex = max((max_x - min_x) * 0.58, 1.0)
+            ey = max((max_y - min_y) * 0.58, 1.0)
+            shadow_pts: List[Tuple[float, float]] = []
+            for k in range(24):
+                ang = (2.0 * math.pi * k) / 24.0
+                rq = rot_pt((ex * math.cos(ang), ey * math.sin(ang), bed_rel_z))
+                shadow_pts.append((pcx + rq[0] * scale, pcy - rq[2] * scale))
+            s_center = rot_pt((0.0, 0.0, bed_rel_z))
+            sc2 = (pcx + s_center[0] * scale, pcy - s_center[2] * scale, -1e9)
+            for k in range(24):
+                p_a = shadow_pts[k]
+                p_b = shadow_pts[(k + 1) % 24]
+                _fill_triangle_zbuf(
+                    panel,
+                    zbuf,
+                    panel_size,
+                    panel_size,
+                    sc2,
+                    (p_a[0], p_a[1], -1e9),
+                    (p_b[0], p_b[1], -1e9),
+                    (28, 31, 38),
+                )
+
+        # Reset zbuf after ground shadow so geometry always renders over shadow
+        zbuf = [-math.inf] * (panel_size * panel_size)
+
         for p0, p1, p2, nrm, rgb in centered:
             q0 = rot_pt(p0)
             q1 = rot_pt(p1)
             q2 = rot_pt(p2)
             rn = rot_pt(nrm)
-            depth = (q0[1] + q1[1] + q2[1]) / 3.0
+            # Viewing direction in rotated space is along +Y (eye is at -Y looking toward +Y); closer is smaller ry -> depth = -ry
+            facing_eye = rn[1] < 0.0
             dot = abs(rn[0] * lx + rn[1] * ly + rn[2] * lz)
             shade = min(1.0, max(0.28, 0.34 + 0.66 * dot))
-            shaded = (int(rgb[0] * shade), int(rgb[1] * shade), int(rgb[2] * shade))
-            projected.append(
-                (
-                    depth,
-                    (pcx + q0[0] * scale, pcy - q0[2] * scale),
-                    (pcx + q1[0] * scale, pcy - q1[2] * scale),
-                    (pcx + q2[0] * scale, pcy - q2[2] * scale),
-                    shaded,
-                )
+            if cut is not None and not facing_eye:
+                # Distinct cut-interior back-face tint so internal walls & cavities read immediately
+                base_col = (196, 128, 92)
+            else:
+                base_col = rgb
+            shaded = (int(base_col[0] * shade), int(base_col[1] * shade), int(base_col[2] * shade))
+            _fill_triangle_zbuf(
+                panel,
+                zbuf,
+                panel_size,
+                panel_size,
+                (pcx + q0[0] * scale, pcy - q0[2] * scale, -q0[1]),
+                (pcx + q1[0] * scale, pcy - q1[2] * scale, -q1[1]),
+                (pcx + q2[0] * scale, pcy - q2[2] * scale, -q2[1]),
+                shaded,
             )
-        projected.sort(key=lambda item: -item[0])
-        for _, s0, s1, s2, col in projected:
-            _fill_triangle(panel, panel_size, panel_size, s0, s1, s2, col)
 
-        # Panel border + label
+        # Depth-tested crease edges for crisp readability
+        edge_rgb = (18, 22, 28)
+        for ea, eb in creases:
+            qa = rot_pt(ea)
+            qb = rot_pt(eb)
+            _draw_line_zbuf(
+                panel,
+                zbuf,
+                panel_size,
+                panel_size,
+                (pcx + qa[0] * scale, pcy - qa[2] * scale, -qa[1]),
+                (pcx + qb[0] * scale, pcy - qb[2] * scale, -qb[1]),
+                edge_rgb,
+                depth_bias=extent * 0.008,
+            )
+
         border = bytes((70, 78, 92))
         panel[0 : panel_size * 3] = border * panel_size
         last_row = (panel_size - 1) * panel_size * 3
@@ -795,8 +1894,8 @@ def _render_turnaround_png(
             panel[r_off : r_off + 3] = border
         _draw_text(panel, panel_size, panel_size, 8, 8, label, (240, 244, 250))
 
-        col_idx = idx % 2
-        row_idx = idx // 2
+        col_idx = idx % cols
+        row_idx = idx // cols
         px = margin + col_idx * (panel_size + margin)
         py = header_h + margin + row_idx * (panel_size + margin)
         for row in range(panel_size):
@@ -808,6 +1907,51 @@ def _render_turnaround_png(
     return True, None
 
 
+def check_mesh_brim_triggers(
+    verts: Sequence[Tuple[float, float, float]],
+    faces: Sequence[Tuple[int, int, int]],
+    material: str = "pla",
+    object_name: str = "part",
+) -> List[Finding]:
+    """Lightweight warp_risk + stability check used by bambu_3mf_pack for auto-brim escalation."""
+    if not verts or not faces:
+        return []
+    normals, areas, centroids, _ = _face_geom(verts, faces)
+    zs = [v[2] for v in verts]
+    return _check_warp_and_stability(
+        verts=verts,
+        faces=faces,
+        normals=normals,
+        areas=areas,
+        centroids=centroids,
+        bed_z=min(zs),
+        z_max=max(zs),
+        material=material,
+        object_name=object_name,
+    )
+
+
+def _parse_accept_args(items: Optional[Sequence[str]]) -> Dict[str, int]:
+    accepted: Dict[str, int] = {}
+    for raw in items or ():
+        if "=" not in raw:
+            raise ValueError(f"Invalid --accept value {raw!r}; expected RULE=COUNT (e.g. overhang=1)")
+        rule_name, count_str = raw.split("=", 1)
+        rule_name = rule_name.strip()
+        count = int(count_str.strip())
+        if count < 0:
+            raise ValueError(f"--accept count must be >= 0, got {count}")
+        accepted[rule_name] = count
+    return accepted
+
+
+def _parse_bed_arg(bed_str: str) -> Tuple[float, float, float]:
+    parts = [float(x.strip()) for x in bed_str.split(",")]
+    if len(parts) != 3 or any(v <= 0 for v in parts):
+        raise ValueError(f"Invalid --bed {bed_str!r}; expected 'X,Y,Z' positive mm values")
+    return (parts[0], parts[1], parts[2])
+
+
 def inspect_cad(
     input_path: Path,
     profile: str = "standard",
@@ -817,13 +1961,27 @@ def inspect_cad(
     render_png: bool = True,
     out_png: Optional[Path] = None,
     receipt_path: Optional[Path] = None,
+    material: str = "pla",
+    nozzle_mm: float = DEFAULT_NOZZLE_MM,
+    min_wall_mm: Optional[float] = None,
+    overhang_limit_deg: float = DEFAULT_OVERHANG_LIMIT_DEG,
+    bed_mm: Tuple[float, float, float] = DEFAULT_BED_MM,
+    accepted: Optional[Mapping[str, int]] = None,
+    strict_warnings: bool = False,
+    views: str = "turnaround",
+    cut: Optional[str] = None,
 ) -> Dict[str, Any]:
     if not input_path.is_file():
         raise FileNotFoundError(f"Input CAD/3MF file not found: {input_path}")
 
+    resolved_min_wall = float(min_wall_mm) if min_wall_mm is not None else round(2.5 * float(nozzle_mm), 3)
+    parsed_cut = _parse_cut_spec(cut)
+    accepted_map: Dict[str, int] = dict(accepted or {})
+
     scene = _load_scene(input_path)
     blockers: List[str] = list(scene.get("unresolved_refs") or [])
     warnings: List[str] = []
+    raw_findings: List[Finding] = []
 
     if not scene["objects"]:
         blockers.append(f"No inspectable 3D mesh objects found in {input_path.name}")
@@ -843,9 +2001,16 @@ def inspect_cad(
         obj_non_manifold = 0
         obj_watertight = True
 
+        merged_verts: List[Tuple[float, float, float]] = []
+        merged_faces: List[Tuple[int, int, int]] = []
+
         for part in obj["parts"]:
             verts = part["verts"]
             faces = part["faces"]
+            v_off = len(merged_verts)
+            merged_verts.extend(verts)
+            merged_faces.extend((a + v_off, b + v_off, c + v_off) for a, b, c in faces)
+
             obj_verts += len(verts)
             obj_tris += len(faces)
             for x, y, z in verts:
@@ -872,36 +2037,91 @@ def inspect_cad(
 
         size = [round(omax[i] - omin[i], 2) for i in range(3)]
         z_min = round(omin[2], 3)
+        z_max = round(omax[2], 3)
+        obj_name = str(obj["name"])
         floating = z_min > z_tolerance_mm
+
         if floating:
-            blockers.append(
-                f"Object {obj['name']} floats above Z=0 (z_min={z_min}mm > {z_tolerance_mm}mm tolerance)."
+            raw_findings.append(
+                Finding(
+                    rule="floating",
+                    severity="fail",
+                    message=f"Object {obj_name} floats above Z=0 (z_min={z_min}mm > {z_tolerance_mm}mm tolerance).",
+                    plain=f"this part sits {z_min:.1f}mm above the print bed instead of touching it",
+                    value=z_min,
+                    where=((omin[0] + omax[0]) * 0.5, (omin[1] + omax[1]) * 0.5, z_min),
+                    object_name=obj_name,
+                )
             )
         elif z_min < -0.5:
-            warnings.append(f"Object {obj['name']} extends below Z=0 (z_min={z_min}mm); check bed clipping.")
+            raw_findings.append(
+                Finding(
+                    rule="bed_clip",
+                    severity="warn",
+                    message=f"Object {obj_name} extends below Z=0 (z_min={z_min}mm); check bed clipping.",
+                    plain=f"bottom of part dips {abs(z_min):.1f}mm below the bed plane",
+                    value=z_min,
+                    object_name=obj_name,
+                )
+            )
 
         if not obj_watertight:
             all_watertight = False
-            msg = (
-                f"Object {obj['name']} is not watertight "
-                f"(open_edges={obj_open}, non_manifold_edges={obj_non_manifold})."
+            raw_findings.append(
+                Finding(
+                    rule="mesh",
+                    severity="warn" if allow_non_watertight else "fail",
+                    message=(
+                        f"Object {obj_name} is not watertight "
+                        f"(open_edges={obj_open}, non_manifold_edges={obj_non_manifold})."
+                    ),
+                    plain="the mesh has open holes or non-manifold edges that the slicer has to guess at",
+                    value=float(obj_open + obj_non_manifold),
+                    object_name=obj_name,
+                )
             )
-            if allow_non_watertight:
-                warnings.append(msg)
-            else:
-                blockers.append(msg)
 
         if profile == "detailed-character" and size[2] < min_character_height_mm:
-            blockers.append(
-                f"Object {obj['name']} height {size[2]}mm is below the {min_character_height_mm:.1f}mm "
-                f"detailed-character floor for a 0.4mm nozzle (risks smeared face/eye bands). "
-                f"Scale up to >= {min_character_height_mm:.0f}mm or switch to --profile simple-block."
+            raw_findings.append(
+                Finding(
+                    rule="character_scale",
+                    severity="fail",
+                    message=(
+                        f"Object {obj_name} height {size[2]}mm is below the {min_character_height_mm:.1f}mm "
+                        f"detailed-character floor for a 0.4mm nozzle (risks smeared face/eye bands). "
+                        f"Scale up to >= {min_character_height_mm:.0f}mm or switch to --profile simple-block."
+                    ),
+                    plain=f"detailed character is only {size[2]:.0f}mm tall (needs >= {min_character_height_mm:.0f}mm for crisp facial details)",
+                    value=size[2],
+                    object_name=obj_name,
+                )
             )
+
+        # Expanded pure-stdlib FDM physics checks
+        normals, areas, centroids, _ = _face_geom(merged_verts, merged_faces)
+        multi_part = len(obj["parts"]) > 1
+
+        raw_findings.extend(_check_connected_solids(merged_verts, merged_faces, obj_name, multi_part=multi_part))
+        raw_findings.extend(_check_build_volume(size, bed_mm, obj_name))
+        if not floating:
+            raw_findings.extend(_check_floating_regions(merged_verts, merged_faces, omin[2], z_tolerance_mm, obj_name))
+        raw_findings.extend(
+            _check_overhang(merged_verts, merged_faces, normals, areas, centroids, omin[2], overhang_limit_deg, obj_name)
+        )
+        if profile != "hueforge":
+            raw_findings.extend(
+                _check_min_wall(merged_verts, merged_faces, normals, areas, centroids, resolved_min_wall, obj_name)
+            )
+        raw_findings.extend(_check_hole_ceiling(merged_verts, merged_faces, omin[2], obj_name))
+        raw_findings.extend(
+            _check_warp_and_stability(merged_verts, merged_faces, normals, areas, centroids, omin[2], z_max, material, obj_name)
+        )
+        raw_findings.extend(_check_skinny_pins(merged_verts, merged_faces, omin[2], z_max, obj_name))
 
         obj_reports.append(
             {
                 "id": obj["id"],
-                "name": obj["name"],
+                "name": obj_name,
                 "vertex_count": obj_verts,
                 "triangle_count": obj_tris,
                 "bbox_min": [round(v, 3) for v in omin],
@@ -915,12 +2135,36 @@ def inspect_cad(
             }
         )
 
+    # Apply --accept RULE=COUNT baseline suppression
+    by_rule_counts: Counter = Counter(f.rule for f in raw_findings)
+    active_findings: List[Finding] = []
+    accepted_findings: List[Finding] = []
+    for f in raw_findings:
+        limit = accepted_map.get(f.rule, 0)
+        if limit > 0 and by_rule_counts[f.rule] <= limit:
+            accepted_findings.append(f)
+        else:
+            active_findings.append(f)
+
+    active_findings.sort(key=lambda f: (f.severity != "fail", f.rule))
+    for f in active_findings:
+        if f.severity == "fail" or (strict_warnings and f.severity == "warn"):
+            blockers.append(f.message)
+        else:
+            warnings.append(f.message)
+
     png_generated = False
     png_path_str: Optional[str] = None
     render_note: Optional[str] = None
     if render_png and total_triangles > 0:
         target_png = out_png or input_path.with_name(f"{input_path.stem}_turnaround.png")
-        ok, note = _render_turnaround_png(scene, target_png, title=input_path.name)
+        ok, note = _render_turnaround_png(
+            scene,
+            target_png,
+            title=input_path.name,
+            views_mode=views,
+            cut=parsed_cut,
+        )
         png_generated = ok
         png_path_str = str(target_png.resolve()) if ok else None
         render_note = note
@@ -929,15 +2173,24 @@ def inspect_cad(
 
     verdict = "PASS" if not blockers else "BLOCKED"
     receipt = {
-        "schema_version": "1.0",
+        "schema_version": "2.0",
         "timestamp": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "input_path": str(input_path.resolve()),
         "input_name": input_path.name,
         "input_sha256": sha256_file(input_path),
         "profile": profile,
+        "material": material.lower(),
+        "nozzle_mm": nozzle_mm,
+        "min_wall_mm": resolved_min_wall,
+        "overhang_limit_deg": overhang_limit_deg,
+        "bed_mm": list(bed_mm),
+        "views": views,
+        "cut": parsed_cut[2] if parsed_cut else None,
         "verdict": verdict,
         "blockers": blockers,
         "warnings": warnings,
+        "findings": [f.to_dict() for f in active_findings],
+        "accepted_findings": [f.to_dict() for f in accepted_findings],
         "png_generated": png_generated,
         "png_path": png_path_str,
         "render_note": render_note,
@@ -962,32 +2215,33 @@ def inspect_cad(
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    parser = argparse.ArgumentParser(description="Pure-stdlib pre-slice CAD geometry lint and 4-angle colored turnaround previewer.")
+    parser = argparse.ArgumentParser(
+        description="Pure-stdlib pre-slice CAD FDM physics linter and multi-view/cross-section previewer."
+    )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_ins = sub.add_parser("inspect", help="Inspect a packed .3mf (or .stl/.npz), render 4-angle PNG, and emit SHA-256 receipt.")
+    p_ins = sub.add_parser("inspect", help="Inspect a .3mf/.stl/.npz, run FDM physics checks, render PNG, and emit SHA-256 receipt.")
     p_ins.add_argument("--input", required=True, help="Path to packed .3mf, .stl, or .npz mesh.")
     p_ins.add_argument(
         "--profile",
-        choices=("standard", "detailed-character", "simple-block"),
+        choices=("standard", "detailed-character", "simple-block", "hueforge"),
         default="standard",
-        help="Geometry detail profile (detailed-character enforces >= 70mm height on 0.4mm nozzle).",
+        help="Geometry profile (detailed-character enforces >= 70mm height; hueforge skips thin-wall check on 0.08mm relief).",
     )
-    p_ins.add_argument(
-        "--min-character-height",
-        type=float,
-        default=DEFAULT_MIN_CHARACTER_HEIGHT_MM,
-        help="Minimum height in mm for detailed-character profile (default 70.0).",
-    )
-    p_ins.add_argument(
-        "--z-tolerance",
-        type=float,
-        default=DEFAULT_Z_CONTACT_TOLERANCE_MM,
-        help="Maximum allowed z_min above 0mm before flagging floating geometry (default 0.25).",
-    )
+    p_ins.add_argument("--min-character-height", type=float, default=DEFAULT_MIN_CHARACTER_HEIGHT_MM, help="Minimum height in mm for detailed-character profile (default 70.0).")
+    p_ins.add_argument("--z-tolerance", type=float, default=DEFAULT_Z_CONTACT_TOLERANCE_MM, help="Maximum allowed z_min above 0mm before flagging floating geometry (default 0.25).")
+    p_ins.add_argument("--material", choices=tuple(MATERIAL_SHRINK_FACTOR.keys()), default="pla", help="Filament material for warp-risk scaling (default pla).")
+    p_ins.add_argument("--nozzle", type=float, default=DEFAULT_NOZZLE_MM, help="Nozzle diameter in mm; derives default min_wall = 2.5x nozzle (default 0.4).")
+    p_ins.add_argument("--min-wall", type=float, default=None, help="Explicit minimum wall thickness in mm (overrides 2.5x nozzle).")
+    p_ins.add_argument("--overhang-limit", type=float, default=DEFAULT_OVERHANG_LIMIT_DEG, help="Max unsupported overhang angle from vertical in degrees (default 45.0).")
+    p_ins.add_argument("--bed", default="256,256,256", help="Build volume X,Y,Z in mm (default 256,256,256).")
+    p_ins.add_argument("--accept", action="append", default=[], help="Accept known findings baseline as RULE=COUNT (repeatable).")
+    p_ins.add_argument("--strict-warnings", action="store_true", help="Treat printability warnings as blocking failures.")
+    p_ins.add_argument("--views", choices=("turnaround", "operator", "full"), default="turnaround", help="Preview panel layout (turnaround=4 angles, operator=iso/back/top/underside, full=6-panel).")
+    p_ins.add_argument("--cut", default=None, help="Cross-section clipping plane AXIS=MM (e.g. 'z=5.0' or 'x=0').")
     p_ins.add_argument("--allow-non-watertight", action="store_true", help="Downgrade open/non-manifold edges to warnings.")
-    p_ins.add_argument("--no-render", action="store_true", help="Skip 4-angle PNG rendering.")
-    p_ins.add_argument("--out-png", default=None, help="Explicit output path for 4-angle turnaround PNG.")
+    p_ins.add_argument("--no-render", action="store_true", help="Skip PNG rendering.")
+    p_ins.add_argument("--out-png", default=None, help="Explicit output path for preview PNG.")
     p_ins.add_argument("--receipt", default=None, help="Explicit output path for cad-preview-receipt.json.")
 
     args = parser.parse_args(argv)
@@ -1002,6 +2256,15 @@ def main(argv: Optional[List[str]] = None) -> int:
                 render_png=not args.no_render,
                 out_png=Path(args.out_png) if args.out_png else None,
                 receipt_path=Path(args.receipt) if args.receipt else None,
+                material=args.material,
+                nozzle_mm=args.nozzle,
+                min_wall_mm=args.min_wall,
+                overhang_limit_deg=args.overhang_limit,
+                bed_mm=_parse_bed_arg(args.bed),
+                accepted=_parse_accept_args(args.accept),
+                strict_warnings=args.strict_warnings,
+                views=args.views,
+                cut=args.cut,
             )
             print(json.dumps(result, indent=2))
             return 0 if result["verdict"] == "PASS" else 2
