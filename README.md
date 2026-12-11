@@ -62,7 +62,7 @@ When a tight fit matters, `bambu_fit_test.py` generates a pure-stdlib binary STL
 
 ### Geometry-driven `.3mf` packing and zero-warning CLI slicing
 
-`bambu_3mf_pack.py` packages STL and NPZ parts using official `@BBL P2S` presets, `--mode art|functional|hueforge`, automatic `5 mm` outer brim escalation when `warp_risk` or `stability` fires, repeatable `--pause-z` hardware pauses (`M400 U1` for embedded magnets or nuts), parent `<object>` extruder metadata, single-pass `paint_color` remapping, `flush_multiplier >= 0.75` (`>= 0.90` when white borders red, blue, or yellow), `alignedrectilinear` 100% infill for HueForge slabs, `classic` walls at `>= 0.20 mm`, and `256 x 256 mm` plus Prime Tower clearances.
+`bambu_3mf_pack.py` packages STL and NPZ parts using official `@BBL P2S` presets, `--mode art|functional|hueforge`, automatic `5 mm` outer brim escalation when `warp_risk` or `stability` fires, repeatable `--pause-z` hardware pauses (`M400 U1` for embedded magnets or nuts), parent `<object>` extruder metadata, single-pass `paint_color` remapping, `flush_multiplier` defaulting to `0.80` with a `>= 0.75` audit floor (set `0.90` in the manifest when pure white borders red, blue, or yellow), `alignedrectilinear` 100% infill for HueForge slabs, `classic` walls at `>= 0.20 mm`, and `256 x 256 mm` plus Prime Tower clearances.
 
 `bambu_slice_gate.py` normalizes `--export-3mf` to a bare relative filename so Bambu Studio CLI does not drop the output, checks `return_code == 0` and empty `warning_message`, verifies the SHA-256 CAD receipt, parses real print time and filament grams from `Metadata/slice_info.config`, extracts `plate_1.png`, and checks live AMS runway with a 15% safety buffer.
 
@@ -242,7 +242,7 @@ from cad_lib import (
 )
 ```
 
-Counterbores add a single-layer sacrificial bridge so screw pockets print clean without supports, horizontal holes wider than `16 mm` add a 30-degree self-supporting roof crown, magnet pockets support both press-fit and mid-print embedded cavities, snap arms check material strain limits, and `apply_color_region` applies non-coplanar boolean offsets so Bambu Studio never chokes on overlapping multi-color faces.
+Counterbores add two sacrificial bridge layers (requiring `depth > head_depth + 2 * layer_height`) so screw pockets print clean without supports, horizontal holes wider than `16 mm` add a 30-degree self-supporting roof crown, magnet pockets support both press-fit and mid-print embedded cavities, snap arms check material strain limits, and `apply_color_region` applies non-coplanar boolean offsets so Bambu Studio never chokes on overlapping multi-color faces.
 
 ## Starter examples
 
