@@ -157,8 +157,11 @@ def stand_tilted(
 
     tilted = solid.rotate(rot)
     bb = tilted.bounding_box()
-    # Shave bottom tip by half-facet vertical cut (at 45 deg, shaving dz creates ~2*dz flat width)
-    shave = max(0.5, facet_mm * 0.5 * math.sin(math.radians(abs(tilt_deg))))
+    # For a 90-deg corner tilted by theta (0 < theta < 90), shaving vertical depth dz creates
+    # horizontal bed contact width w = dz / tan(theta) + dz * tan(theta) = dz / (sin(theta) * cos(theta)).
+    theta = math.radians(abs(tilt_deg) % 90.0)
+    sin_cos = math.sin(theta) * math.cos(theta)
+    shave = facet_mm * sin_cos if sin_cos > 1e-3 else max(0.5, facet_mm * 0.5)
     seated = tilted.translate((0.0, 0.0, -bb[2] - shave))
 
     bb2 = seated.bounding_box()

@@ -176,6 +176,11 @@ def generate_fit_test_stl(
 
     clearances = compute_clearance_steps(start_clearance, step=step_mm, count=count, floor=0.1)
     max_clr = max(clearances)
+    if kind == "peg" and nominal_mm - max_clr < 2.0:
+        raise ValueError(
+            f"Smallest peg diameter ({nominal_mm - max_clr:.2f}mm = nominal {nominal_mm}mm - max clearance {max_clr}mm) "
+            f"is below the 2.0mm printable floor; raise nominal_mm >= {2.0 + max_clr:.2f}mm or reduce clearances."
+        )
     feature_span_x = nominal_mm + max_clr if kind in ("bore", "slot") else nominal_mm
     feature_span_y = (
         (slot_depth_mm if slot_depth_mm is not None else nominal_mm) + (max_clr if kind == "slot" else 0.0)
@@ -281,7 +286,7 @@ def generate_fit_test_stl(
             inner = _rect_ring_matching(cx - sw * 0.5, cx + sw * 0.5, cy - sd * 0.5, cy + sd * 0.5, nx, ny_feat)
             actual_dim = {"slot_x_mm": sw, "slot_y_mm": sd}
         else:  # peg
-            dia = round(max(2.0, nominal_mm - clr), 4)
+            dia = round(nominal_mm - clr, 4)
             inner = _circle_ring_matching(outer, cx, cy, dia * 0.5)
             actual_dim = {"peg_dia_mm": dia, "peg_height_mm": peg_height_mm}
 

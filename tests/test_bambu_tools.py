@@ -1103,6 +1103,10 @@ def test_fit_test_coupons_are_watertight_and_pass_cad_preview(tmp_path: Path) ->
     )
     assert len({s["label"] for s in fine["steps"]}) == 5
 
+    # Peg sweep whose smallest peg drops below 2.0mm must be rejected rather than silently clamped identical
+    with pytest.raises(ValueError, match="Smallest peg diameter"):
+        bambu_fit_test.generate_fit_test_stl(tmp_path / "bad_peg.stl", kind="peg", nominal_mm=2.0)
+
 
 def test_clip_triangle_preserves_winding_for_all_vertex_rotations() -> None:
     # Triangle in XY with +Z normal: (0,0,0), (10,0,0), (0,10,0); clip x <= 4 across all 3 cyclic rotations
@@ -1120,12 +1124,16 @@ def test_viewer_http_endpoints_and_parametric_rebuild(tmp_path: Path) -> None:
     import threading
     import urllib.request
 
+    # Sibling helper module beside the parametric script + keyword-only + numeric Literal choices
+    (tmp_path / "sibling_helper.py").write_text("SCALE = 1.0\n", encoding="utf-8")
     part_script = tmp_path / "param_box.py"
     part_script.write_text(
         "from pathlib import Path\n"
         "from typing import Literal\n"
-        "def build(out_path: Path, width: float = 20.0, count: int = 2, style: Literal['a', 'b'] = 'a', hollow: bool = False):\n"
-        "    hx = width / 2.0\n"
+        "import sibling_helper\n"
+        "def build(out_path: Path, width: float = 20.0, *, count: int = 2, teeth: Literal[12, 24] = 12, hollow: bool = False):\n"
+        "    assert isinstance(teeth, int)\n"
+        "    hx = (width * sibling_helper.SCALE) / 2.0\n"
         "    v = [(-hx,-10,0),(hx,-10,0),(hx,10,0),(-hx,10,0),(-hx,-10,10),(hx,-10,10),(hx,10,10),(-hx,10,10)]\n"
         "    tris = [(0,2,1),(0,3,2),(4,5,6),(4,6,7),(0,1,5),(0,5,4),(2,3,7),(2,7,6),(0,4,7),(0,7,3),(1,2,6),(1,6,5)]\n"
         "    lines = ['solid b']\n"
@@ -1138,7 +1146,9 @@ def test_viewer_http_endpoints_and_parametric_rebuild(tmp_path: Path) -> None:
 
     schema = bambu_viewer.extract_parametric_schema(part_script)
     kinds = {p["name"]: p["kind"] for p in schema}
-    assert kinds == {"width": "float", "count": "int", "style": "choice", "hollow": "bool"}
+    assert kinds == {"width": "float", "count": "int", "teeth": "choice", "hollow": "bool"}
+    teeth_param = next(p for p in schema if p["name"] == "teeth")
+    assert teeth_param["choices"] == [12, 24]
 
     state = bambu_viewer.build_viewer_state(model_path=None, script_path=part_script)
     server = bambu_viewer.make_viewer_server(state, host="127.0.0.1", port=0)
@@ -1148,13 +1158,14 @@ def test_viewer_http_endpoints_and_parametric_rebuild(tmp_path: Path) -> None:
     try:
         html_body = urllib.request.urlopen(f"http://127.0.0.1:{port}/").read().decode("utf-8")
         assert "Panda Panda Panda" in html_body
+        assert "p.choices[Number(inp.value)]" in html_body
         scene_data = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{port}/api/scene").read().decode("utf-8"))
         assert scene_data["mesh"]["triangle_count"] == 12
         assert scene_data["mesh"]["bounds_max"][0] == pytest.approx(10.0)
 
         req = urllib.request.Request(
             f"http://127.0.0.1:{port}/api/rebuild",
-            data=json.dumps({"width": 36.0}).encode("utf-8"),
+            data=json.dumps({"width": 36.0, "teeth": 24}).encode("utf-8"),
             headers={"Content-Type": "application/json", "X-PPP-Token": state["csrf_token"]},
             method="POST",
         )
