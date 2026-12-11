@@ -1439,6 +1439,26 @@ def test_guide_inspect_steps_detects_supports_brim_pause_and_multipart(tmp_path:
     assert res_bridge["triggers"] == ["sacrificial_bridge"]
     assert "disconnect" in res_bridge["studio_prompts"]
 
+    # 4. Explicit per-step glue: false must NOT inherit project-wide glue
+    manifest_dry_step = tmp_path / "dry_step.json"
+    manifest_dry_step.write_text(
+        json.dumps({
+            "preset": "0.16mm High Quality @BBL P2S",
+            "glue": "gel CA super glue",
+            "assembly_steps": [
+                {"title": "Snap MX switch", "glue": False, "do": "Press switch straight into socket dry."},
+                {"title": "Seat swimmer tile", "do": "Drop tile into pocket."},
+            ],
+            "objects": [{"name": "Frame", "parts": [{"source": str(box_stl), "extruder": 3}]}],
+        }),
+        encoding="utf-8",
+    )
+    res_dry = bambu_guide.inspect_steps(plain_3mf, manifest_path=manifest_dry_step)
+    assert res_dry["steps"][0]["glue"] is None
+    assert "glue" not in res_dry["steps"][0]["do"].lower()
+    assert res_dry["steps"][1]["glue"] == "gel CA super glue"
+    assert "gel ca super glue" in res_dry["steps"][1]["do"].lower()
+
 
 def test_guide_render_html_t3_contract_and_webgl_fallback(tmp_path: Path) -> None:
     gif1 = tmp_path / "step1.gif"

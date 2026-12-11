@@ -165,7 +165,20 @@ def inspect_steps(input_path: Path, manifest_path: Optional[Path] = None) -> Dic
         glue_spec = str(manifest.get("glue") or "").strip()
         if custom_steps:
             for cs in custom_steps:
-                step_glue = str(cs.get("glue") or glue_spec).strip()
+                if "glue" in cs:
+                    raw_step_glue = cs.get("glue")
+                    if (
+                        raw_step_glue is False
+                        or raw_step_glue is None
+                        or str(raw_step_glue).strip().lower() in ("", "false", "none", "no")
+                    ):
+                        step_glue = ""
+                    elif raw_step_glue is True:
+                        step_glue = glue_spec or "gel CA super glue"
+                    else:
+                        step_glue = str(raw_step_glue).strip()
+                else:
+                    step_glue = glue_spec
                 do_text = str(cs.get("do") or "Align mating features and press parts together straight along the insertion axis.")
                 if step_glue and "glue" not in do_text.lower():
                     do_text = f"Apply small dots of {step_glue} to mating flat surfaces first. {do_text}"
