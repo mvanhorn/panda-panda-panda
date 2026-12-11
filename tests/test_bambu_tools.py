@@ -1103,6 +1103,10 @@ def test_fit_test_coupons_are_watertight_and_pass_cad_preview(tmp_path: Path) ->
     )
     assert len({s["label"] for s in fine["steps"]}) == 5
 
+    # Peg sweep whose smallest peg drops below 2.0mm must be rejected rather than silently clamped identical
+    with pytest.raises(ValueError, match="Smallest peg diameter"):
+        bambu_fit_test.generate_fit_test_stl(tmp_path / "bad_peg.stl", kind="peg", nominal_mm=2.0)
+
 
 def test_clip_triangle_preserves_winding_for_all_vertex_rotations() -> None:
     # Triangle in XY with +Z normal: (0,0,0), (10,0,0), (0,10,0); clip x <= 4 across all 3 cyclic rotations
@@ -1116,16 +1120,26 @@ def test_clip_triangle_preserves_winding_for_all_vertex_rotations() -> None:
             assert nz > 0.0, f"Flipped winding on rotation {rot}: {a}, {b}, {c}"
 
 
-def test_viewer_http_endpoints_and_parametric_rebuild(tmp_path: Path) -> None:
-    import threading
-    import urllib.request
-
+def _write_viewer_param_fixture(tmp_path: Path) -> Path:
+    """Create a parametric part script + sibling helper exercising keyword-only and typed Literal params."""
+    (tmp_path / "sibling_helper.py").write_text("SCALE = 1.0\n", encoding="utf-8")
     part_script = tmp_path / "param_box.py"
     part_script.write_text(
         "from pathlib import Path\n"
         "from typing import Literal\n"
-        "def build(out_path: Path, width: float = 20.0, count: int = 2, style: Literal['a', 'b'] = 'a', hollow: bool = False):\n"
-        "    hx = width / 2.0\n"
+        "import sibling_helper\n"
+        "def build(\n"
+        "    out_path: Path,\n"
+        "    width: float = 20.0,\n"
+        "    *,\n"
+        "    count: int = 2,\n"
+        "    teeth: Literal[12, 24] = 12,\n"
+        "    mirror: Literal[True, False] = True,\n"
+        "    hollow: bool = False,\n"
+        "):\n"
+        "    assert type(teeth) is int, f'expected int teeth, got {type(teeth)}'\n"
+        "    assert type(mirror) is bool, f'expected bool mirror, got {type(mirror)}'\n"
+        "    hx = (width * sibling_helper.SCALE + (2.0 if teeth == 24 else 0.0) + (0.0 if mirror else 4.0)) / 2.0\n"
         "    v = [(-hx,-10,0),(hx,-10,0),(hx,10,0),(-hx,10,0),(-hx,-10,10),(hx,-10,10),(hx,10,10),(-hx,10,10)]\n"
         "    tris = [(0,2,1),(0,3,2),(4,5,6),(4,6,7),(0,1,5),(0,5,4),(2,3,7),(2,7,6),(0,4,7),(0,7,3),(1,2,6),(1,6,5)]\n"
         "    lines = ['solid b']\n"
@@ -1135,10 +1149,23 @@ def test_viewer_http_endpoints_and_parametric_rebuild(tmp_path: Path) -> None:
         "    out_path.write_text('\\n'.join(lines) + '\\n', encoding='utf-8')\n",
         encoding="utf-8",
     )
+    return part_script
+
+
+def test_viewer_http_endpoints_and_parametric_rebuild(tmp_path: Path) -> None:
+    import threading
+    import urllib.error
+    import urllib.request
+
+    part_script = _write_viewer_param_fixture(tmp_path)
 
     schema = bambu_viewer.extract_parametric_schema(part_script)
     kinds = {p["name"]: p["kind"] for p in schema}
-    assert kinds == {"width": "float", "count": "int", "style": "choice", "hollow": "bool"}
+    assert kinds == {"width": "float", "count": "int", "teeth": "choice", "mirror": "choice", "hollow": "bool"}
+    teeth_param = next(p for p in schema if p["name"] == "teeth")
+    assert teeth_param["choices"] == [12, 24]
+    mirror_param = next(p for p in schema if p["name"] == "mirror")
+    assert mirror_param["choices"] == [True, False]
 
     state = bambu_viewer.build_viewer_state(model_path=None, script_path=part_script)
     server = bambu_viewer.make_viewer_server(state, host="127.0.0.1", port=0)
@@ -1154,16 +1181,15 @@ def test_viewer_http_endpoints_and_parametric_rebuild(tmp_path: Path) -> None:
 
         req = urllib.request.Request(
             f"http://127.0.0.1:{port}/api/rebuild",
-            data=json.dumps({"width": 36.0}).encode("utf-8"),
+            data=json.dumps({"width": 30.0, "teeth": 24, "mirror": False}).encode("utf-8"),
             headers={"Content-Type": "application/json", "X-PPP-Token": state["csrf_token"]},
             method="POST",
         )
         rebuilt = json.loads(urllib.request.urlopen(req).read().decode("utf-8"))
+        # width 30 + 2 (teeth=24) + 4 (mirror=False) = 36 -> max_x = 18.0
         assert rebuilt["mesh"]["bounds_max"][0] == pytest.approx(18.0)
 
         # Missing CSRF token -> 403
-        import urllib.error
-
         bad_req = urllib.request.Request(
             f"http://127.0.0.1:{port}/api/rebuild",
             data=json.dumps({"width": 36.0}).encode("utf-8"),
@@ -1184,6 +1210,150 @@ def test_viewer_http_endpoints_and_parametric_rebuild(tmp_path: Path) -> None:
         with pytest.raises(urllib.error.HTTPError) as exc_info2:
             urllib.request.urlopen(bad_kw)
         assert exc_info2.value.code == 400
+    finally:
+        server.shutdown()
+        server.server_close()
+        if state.get("_tmp_dir") is not None:
+            state["_tmp_dir"].cleanup()
+
+
+def test_viewer_dropdown_js_handler_preserves_literal_types(tmp_path: Path) -> None:
+    import re
+    import shutil
+    import subprocess
+    import threading
+    import urllib.request
+
+    node_bin = shutil.which("node")
+    if node_bin is None:
+        pytest.skip("node not installed; skipping viewer JS dropdown execution check")
+    probe = subprocess.run(
+        [node_bin, "-e", "process.exit(typeof globalThis.fetch === 'function' ? 0 : 1)"],
+        capture_output=True,
+        check=False,
+    )
+    if probe.returncode != 0:
+        pytest.skip("node lacks globalThis.fetch (requires Node 18+); skipping viewer JS dropdown check")
+
+    part_script = _write_viewer_param_fixture(tmp_path)
+    state = bambu_viewer.build_viewer_state(model_path=None, script_path=part_script)
+    server = bambu_viewer.make_viewer_server(state, host="127.0.0.1", port=0)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        html_body = urllib.request.urlopen(f"http://127.0.0.1:{port}/").read().decode("utf-8")
+        script_match = re.search(r"<script>(.*?)</script>", html_body, re.S)
+        assert script_match is not None
+        viewer_js = script_match.group(1)
+        harness_js = f"""
+const BASE = "http://127.0.0.1:{port}";
+const sentPayloads = [];
+let completedRebuilds = 0;
+const realFetch = globalThis.fetch;
+globalThis.fetch = async (url, opts) => {{
+  const full = url.startsWith("http") ? url : BASE + url;
+  const isRebuild = Boolean(opts && opts.method === "POST" && url === "/api/rebuild");
+  if (isRebuild) sentPayloads.push(JSON.parse(opts.body));
+  const res = await realFetch(full, opts);
+  if (isRebuild) {{
+    const origJson = res.json.bind(res);
+    res.json = async () => {{
+      const data = await origJson();
+      queueMicrotask(() => {{ completedRebuilds += 1; }});
+      return data;
+    }};
+  }}
+  return res;
+}};
+function makeEl(tag) {{
+  return {{
+    tagName: tag.toUpperCase(),
+    children: [],
+    style: {{}},
+    value: "",
+    textContent: "",
+    innerHTML: "",
+    disabled: false,
+    checked: false,
+    selected: false,
+    clientWidth: 400,
+    clientHeight: 300,
+    width: 400,
+    height: 300,
+    appendChild(c) {{ this.children.push(c); return c; }},
+    addEventListener() {{}},
+    getContext() {{
+      return new Proxy({{}}, {{
+        get(_, prop) {{
+          if (prop === "getShaderParameter") return () => true;
+          if (prop === "getAttribLocation") return () => 0;
+          return () => ({{}});
+        }},
+      }});
+    }},
+  }};
+}}
+const byId = Object.fromEntries(
+  ["gl","meta","title","cutAxis","cutSlider","cutVal","paramsCard","paramsList","paramStatus","findingsList"]
+    .map(id => [id, makeEl("div")])
+);
+byId.cutAxis.value = "-1";
+globalThis.window = {{ devicePixelRatio: 1, addEventListener() {{}} }};
+globalThis.document = {{
+  getElementById(id) {{ return byId[id] || (byId[id] = makeEl("div")); }},
+  createElement(tag) {{ return makeEl(tag); }},
+}};
+globalThis.atob = (s) => Buffer.from(s, "base64").toString("binary");
+
+{viewer_js}
+
+async function waitUntil(pred, label, timeoutMs = 10000) {{
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {{
+    if (pred()) return;
+    await new Promise(r => setTimeout(r, 20));
+  }}
+  throw new Error("Timed out waiting for: " + label);
+}}
+
+(async () => {{
+  await waitUntil(() => byId.paramsList.children.length > 0, "initial renderParams");
+  const selects = {{}};
+  for (const wrap of byId.paramsList.children) {{
+    const name = wrap.children[0].children[0].textContent;
+    const ctrl = wrap.children[1];
+    if (ctrl.tagName === "SELECT") selects[name] = ctrl;
+  }}
+  if (!selects.teeth || !selects.mirror) throw new Error("Missing Literal selects: " + Object.keys(selects));
+
+  // Change numeric Literal choice teeth: 12 -> 24 and wait for full rebuild completion
+  const opt24 = selects.teeth.children.find(o => o.textContent === "24");
+  selects.teeth.value = opt24.value;
+  selects.teeth.onchange();
+  await waitUntil(() => completedRebuilds >= 1 && byId.paramStatus.textContent !== "Rebuilding...", "teeth rebuild");
+  if (byId.paramStatus.textContent) throw new Error("Teeth rebuild error: " + byId.paramStatus.textContent);
+
+  // Change boolean Literal choice mirror: true -> false and wait for full rebuild completion
+  const optFalse = selects.mirror.children.find(o => o.textContent === "false");
+  selects.mirror.value = optFalse.value;
+  selects.mirror.onchange();
+  await waitUntil(() => completedRebuilds >= 2 && byId.paramStatus.textContent !== "Rebuilding...", "mirror rebuild");
+  if (byId.paramStatus.textContent) throw new Error("Mirror rebuild error: " + byId.paramStatus.textContent);
+
+  console.log(JSON.stringify({{ sentPayloads }}));
+}})().catch(err => {{ console.error(err); process.exit(1); }});
+"""
+        proc = subprocess.run([node_bin, "-e", harness_js], capture_output=True, text=True, timeout=25, check=False)
+        assert proc.returncode == 0, f"Node harness failed: {proc.stderr}\n{proc.stdout}"
+        js_out = json.loads(proc.stdout.strip().splitlines()[-1])
+        payloads = js_out["sentPayloads"]
+        assert len(payloads) == 2
+        assert payloads[0]["teeth"] == 24 and type(payloads[0]["teeth"]) is int
+        assert payloads[1]["mirror"] is False and type(payloads[1]["mirror"]) is bool
+
+        updated_scene = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{port}/api/scene").read().decode("utf-8"))
+        assert updated_scene["mesh"]["bounds_max"][0] == pytest.approx(13.0)
     finally:
         server.shutdown()
         server.server_close()

@@ -108,9 +108,15 @@ def extract_parametric_schema(script_path: Path, fn_name: str = "build") -> List
     args = target.args.args
     defaults = target.args.defaults
     offset = len(args) - len(defaults)
+    paired: List[Tuple[ast.arg, ast.expr]] = [
+        (args[offset + idx], default_node) for idx, default_node in enumerate(defaults)
+    ]
+    for kw_arg, kw_default in zip(target.args.kwonlyargs, target.args.kw_defaults):
+        if kw_default is not None:
+            paired.append((kw_arg, kw_default))
+
     params: List[Dict[str, Any]] = []
-    for idx, default_node in enumerate(defaults):
-        arg = args[offset + idx]
+    for arg, default_node in paired:
         if arg.arg in ("out_path", "output", "draft"):
             continue
         try:
@@ -161,6 +167,9 @@ def rebuild_parametric_script(
         "import importlib.util, json, sys\n"
         "from pathlib import Path\n"
         "script, fn_name, params_json, out_path = sys.argv[1:5]\n"
+        "script_dir = str(Path(script).resolve().parent)\n"
+        "if script_dir not in sys.path:\n"
+        "    sys.path.insert(0, script_dir)\n"
         "spec = importlib.util.spec_from_file_location('ppp_part', script)\n"
         "mod = importlib.util.module_from_spec(spec)\n"
         "spec.loader.exec_module(mod)\n"
@@ -483,8 +492,19 @@ function renderParams(schema) {
     let inp;
     if (p.kind === 'choice') {
       inp = document.createElement('select');
-      p.choices.forEach(c => { const o = document.createElement('option'); o.value = c; o.textContent = c; if (c === p.default) o.selected = true; inp.appendChild(o); });
-      inp.onchange = () => { paramValues[p.name] = inp.value; valSpan.textContent = inp.value; triggerRebuild(); };
+      p.choices.forEach((c, idx) => {
+        const o = document.createElement('option');
+        o.value = String(idx);
+        o.textContent = String(c);
+        if (c === p.default) o.selected = true;
+        inp.appendChild(o);
+      });
+      inp.onchange = () => {
+        const chosen = p.choices[Number(inp.value)];
+        paramValues[p.name] = chosen;
+        valSpan.textContent = String(chosen);
+        triggerRebuild();
+      };
     } else if (p.kind === 'bool') {
       inp = document.createElement('input'); inp.type = 'checkbox'; inp.checked = Boolean(p.default);
       inp.onchange = () => { paramValues[p.name] = inp.checked; valSpan.textContent = String(inp.checked); triggerRebuild(); };

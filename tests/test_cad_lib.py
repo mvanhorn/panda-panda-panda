@@ -101,6 +101,12 @@ def test_snap_arm_strain_corbel_and_stand_tilted(tmp_path: Path) -> None:
     assert cbb[2] == pytest.approx(-17.0, abs=0.05) and cbb[5] == pytest.approx(0.0, abs=0.05)
 
     box = m3d.Manifold.cube((20.0, 20.0, 20.0), center=False)
+    tilted_bare = cad_lib.stand_tilted(box, tilt_deg=45.0, axis="x", facet_mm=2.5, add_fins=False)
+    # Verify actual horizontal bed-contact flat width matches requested facet_mm (~2.5mm, >= 2.0mm)
+    t_mesh = tilted_bare.to_mesh()
+    bed_ys = [float(v[1]) for v in t_mesh.vert_properties if float(v[2]) <= 0.05]
+    assert (max(bed_ys) - min(bed_ys)) == pytest.approx(2.5, abs=0.05)
+
     tilted = cad_lib.stand_tilted(box, tilt_deg=45.0, axis="x", facet_mm=2.5, add_fins=True)
     stl = cad_lib.manifold_to_stl(tilted, tmp_path / "tilted.stl")
     rcpt = bambu_cad_preview.inspect_cad(stl, render_png=False, receipt_path=tmp_path / "tilted.json")
