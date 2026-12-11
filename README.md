@@ -2,11 +2,11 @@
 
 Prompt-to-print multi-color Bambu Lab 3D printing toolkit and AI agent skill.
 
-Turn ideas, photos, and sketches into multi-color Bambu Lab 3D prints - including HueForge ("oil painting") optical filament paintings, mechanical switch clicker plaques, and watertight multi-body CAD models - backed by deterministic preflight, CAD inspection, CLI zero-warning slicing, and stealth background sending.
+Turn ideas, photos, and sketches into multi-color Bambu Lab 3D prints, including HueForge ("oil painting") optical filament reliefs, mechanical switch clicker plaques, and watertight multi-body CAD parts. The pipeline handles live AMS discovery, FDM physics linting, cross-section rendering, stepped fit-test coupons, local WebGL inspection, `.3mf` packing, zero-warning CLI slicing, and background sending on macOS.
 
 > Wondering why it's called Panda Panda Panda? Listen to [this song](https://www.youtube.com/watch?v=E5ONTXHS2mM). 🐼
 
-## The One Rule
+## The one rule
 
 When my family got a 3D printer, I immediately made one rule: no printing anything basic and boring. Everything we print has to be creative, interesting, unique, and something no one else has ever printed before.
 
@@ -18,48 +18,73 @@ Here is a real example we one-shotted using this skill: a 4-spool HueForge ("oil
   <img src="assets/boop-clicker-demo.gif" alt="One-shotted Miso Boop for Good Luck 3D-printed clicker plaque demo" width="360" />
 </p>
 
-> Built and battle-tested on a Bambu Lab P2S + AMS 2 Pro (`0.4 mm` nozzle), with pure Python 3.9+ stdlib gate scripts (zero pip dependencies required for preflight, packing, CAD turnaround rendering, or slicing gates).
+Built on a Bambu Lab P2S + AMS 2 Pro (`0.4 mm` nozzle). All seven core scripts under `scripts/` run on Python 3.9+ stdlib with zero pip dependencies.
 
----
+## How the pipeline works
 
-## Why Panda Panda Panda?
+AI-generated 3D prints fail in predictable ways: tiny figurines smear into confetti, single-view 2D photo projections wreck faces, `0.24 mm` horizontal layers turn eyes into bullseye rings, thin white shells turn pink over red cores, missed-RFID AMS slots print the wrong color, and absolute CLI `--export-3mf` paths drop sliced archives.
 
-AI-generated 3D prints fail in predictable ways: tiny figurines smear into confetti, single-view 2D photo projections wreck faces, `0.24 mm` horizontal layers turn eyes into bullseye rings, thin white shells turn pink over red cores, missed-RFID AMS slots silently print the wrong color, and absolute CLI `--export-3mf` paths silently drop sliced archives.
+Panda Panda Panda turns those failures into automated checks before filament leaves the spool:
 
-**Panda Panda Panda** turns those real-world failures into hard, automated guardrails:
-
+```text
+1. Live AMS & measurements   ->   2. Build (HueForge or CAD)
+   bambu_preflight.py                examples/ & cad_lib/
+   bambu_measurements.py             bambu_fit_test.py
+            |                                 |
+            v                                 v
+4. Stealth background send   <-   3. Pack, lint, view & slice
+   Bambu Studio + cua-driver         bambu_3mf_pack.py
+                                     bambu_cad_preview.py + bambu_viewer.py
+                                     bambu_slice_gate.py
 ```
-1. Preflight & Live AMS  ──▶  2. CAD Inspection & SHA-256 Receipt
-   (bambu_preflight.py)          (bambu_cad_preview.py)
-        │                                 │
-        ▼                                 ▼
-4. Clear-Bed & Stealth Send  ◀──  3. Zero-Warning CLI Slice & Runway Gate
-   (Bambu Studio + cua-driver)       (bambu_slice_gate.py + bambu_3mf_pack.py)
-```
 
-- **Live AMS Discovery & Missed-RFID Protection:** Reads live loaded spool colors, remaining grams, and raw `tray_exist_bits` / `tray_is_bbl_bits` so physically seated non-RFID or missed-RFID spools are never mistaken for empty slots — and never silently mapped onto the wrong color in the Send dialog.
-- **HueForge ("Oil Painting") Default for Detailed Art:** Uses continuous `0.08 mm` heightfields (`0.40 mm` nozzle pitch + `UnsharpMask` micro-contrast + Beer-Lambert optical Transmission Distance blending) and **Z-staggered selective HueForge** to render 7+ painterly shades from just 4 AMS spools in ~14 filament swaps.
-- **Pure-Stdlib FDM Physics Inspector, Cross-Section Renderer & Interactive WebGL Viewer:** Checks watertightness, disconnected stray solids, build volume, floating regions, steep overhangs (> 45 deg), thin walls (`min_wall` via spatial-grid raycasting), bridged `hole_ceiling` counterbore hazards, material-scaled `warp_risk`, bed tipping `stability`, skinny `pin` spikes, and the `70 mm` detailed-character height floor. Emits dual-audience findings (exact XYZ repair math + plain-English labels), renders depth-tested crease-stroked turnaround / operator / `--cut` cross-section PNGs, binds a SHA-256 `cad-preview-receipt.json`, and serves an offline local WebGL2 workbench (`bambu_viewer.py`).
-- **Measurement Provenance, Stepped Fit-Test Coupons & Composable `cad_lib/`:** Tracks caliper measurements and empirical `(printer, material, nozzle)` fit history (`bambu_measurements.py`), generates 10-minute 5-step labeled bore/slot/peg tolerance coupon STLs in pure stdlib (`bambu_fit_test.py`), and ships composable `manifold3d` primitives (`cad_lib/`: sacrificial-bridge counterbores, hex nut pockets, roofed horizontal holes, press-fit/embedded magnet pockets, strain-checked snap arms, 45-degree corbels, hex/slot grilles, and multi-color lettering/region splits).
-- **Geometry-Driven `.3mf` Packager & Auditor:** Enforces official `@BBL P2S` presets, `--mode art|functional|hueforge`, automatic `5 mm` outer brim escalation on `warp_risk`/`stability`, `--pause-z` embedded hardware pauses (`M400 U1`), parent `<object>` extruder metadata, single-pass `paint_color` remapping, `flush_multiplier >= 0.75`, `alignedrectilinear` 100% infill for HueForge slabs, `classic` walls at `>= 0.20 mm`, and `256 × 256 mm` + Prime Tower clearances.
-- **Zero-Warning Bambu Studio CLI Slice Gate:** Normalizes `--export-3mf` to bare relative filenames, verifies `return_code == 0` and empty `warning_message`, parses real print time and weight from `Metadata/slice_info.config`, extracts `plate_1.png`, and checks live AMS filament runway with a 15% safety buffer.
-- **Stealth Background Sending (macOS):** Reuses a single Bambu Studio window (`open -g -a BambuStudio`), verifies a clear build plate on the live camera, manually assigns any missed-RFID slots in the Device tab, confirms exact 1-to-1 AMS mapping in the Send dialog, and verifies `state: RUNNING` + `print_error: 0` afterward — without stealing your screen or cursor.
+### Live AMS discovery and missed-RFID protection
 
----
+`bambu_preflight.py` reads loaded spool colors, remaining grams, and raw `tray_exist_bits` and `tray_is_bbl_bits` from the printer over LAN. Physically seated non-RFID or missed-RFID spools are flagged as `needs_manual_assignment` instead of treated as empty slots, so they do not get mapped onto the wrong color in the Send dialog.
+
+### HueForge ("oil painting") reliefs and multi-body CAD
+
+For portraits, animals, scenes, and plaques, the default workflow builds continuous `0.08 mm` heightfields (`0.40 mm` nozzle pitch, `UnsharpMask` micro-contrast, and Beer-Lambert optical Transmission Distance blending) and Z-staggered selective HueForge layers that render 7+ painterly shades from 4 AMS spools in about 14 swaps.
+
+For functional parts and assemblies, `cad_lib/` provides composable `manifold3d` primitives built around real FDM constraints: sacrificial-bridge counterbores, hex nut pockets, roofed horizontal holes, press-fit and embedded magnet pockets, wall keyholes, Cherry MX switch cutouts, strain-checked snap arms, 45-degree corbels, tilted bed stances, raised/engraved/flush lettering, hex and slot grilles, and non-coplanar multi-color region splits.
+
+### FDM physics linting, cross-sections, and local WebGL viewer
+
+`bambu_cad_preview.py` inspects `.3mf`, `.stl`, and `.npz` meshes in pure stdlib across 12 geometric and printability checks: watertightness and non-manifold edges (`mesh`), disconnected stray solids (`solids`), build volume (`build_volume`), bed clipping (`bed_clip`), floating regions (`floating`), steep overhangs past 45 degrees (`overhang`), thin walls via spatial-grid raycasting (`min_wall`), unsupported counterbore roofs (`hole_ceiling`), material-scaled warp risk (`warp_risk`), tipping balance (`stability`), skinny vertical spikes (`pin`), and the `70 mm` detailed-character height floor (`character_scale`).
+
+Every inspection renders depth-tested, crease-stroked PNGs (4-angle turnaround, operator views including underside, 6-panel full view, or `--cut AXIS=MM` cross-sections) and writes a SHA-256 `cad-preview-receipt.json` tied to the exact `.3mf` file. `bambu_viewer.py` serves an offline localhost WebGL2 workbench with real AMS filament colors, an interactive clipping-plane slider, clickable 3D finding pins, and auto-generated parameter controls that rebuild parametric Python scripts live.
+
+### Measurement provenance and stepped tolerance coupons
+
+`bambu_measurements.py` ships ISO metric fastener tables (`M2` through `M8`), printed fit clearances, and proven hardware specs (`cherry_mx`, `magnet_6x3`, wall keyholes). It tracks every project dimension in `measurements.json` with how it was obtained (caliper reading, datasheet, or fit test) and stores confirmed results in an empirical `(printer, material, nozzle)` history so later projects start from calibrated clearances.
+
+When a tight fit matters, `bambu_fit_test.py` generates a pure-stdlib binary STL of a 5-step labeled bore, slot, or peg tolerance coupon. You print it in about 10 minutes, try the mating part across the five steps, and feed the winning clearance back into `bambu_measurements.py confirm`.
+
+### Geometry-driven `.3mf` packing and zero-warning CLI slicing
+
+`bambu_3mf_pack.py` packages STL and NPZ parts using official `@BBL P2S` presets, `--mode art|functional|hueforge`, automatic `5 mm` outer brim escalation when `warp_risk` or `stability` fires, repeatable `--pause-z` hardware pauses (`M400 U1` for embedded magnets or nuts), parent `<object>` extruder metadata, single-pass `paint_color` remapping, `flush_multiplier >= 0.75` (`>= 0.90` when white borders red, blue, or yellow), `alignedrectilinear` 100% infill for HueForge slabs, `classic` walls at `>= 0.20 mm`, and `256 x 256 mm` plus Prime Tower clearances.
+
+`bambu_slice_gate.py` normalizes `--export-3mf` to a bare relative filename so Bambu Studio CLI does not drop the output, checks `return_code == 0` and empty `warning_message`, verifies the SHA-256 CAD receipt, parses real print time and filament grams from `Metadata/slice_info.config`, extracts `plate_1.png`, and checks live AMS runway with a 15% safety buffer.
+
+### Stealth background sending on macOS
+
+The bundled agent skill reuses a single Bambu Studio window (`open -g -a BambuStudio`), verifies an empty build plate on the live printer camera, assigns any missed-RFID slots in the Device tab, checks exact 1-to-1 AMS mapping in the Send dialog, and confirms `state: RUNNING` with `print_error: 0` without stealing focus or moving your cursor.
 
 ## Requirements
 
-### Core Requirements
+### Core requirements
+
 | Dependency | Purpose | Where to get it |
 |---|---|---|
-| **Bambu Lab Printer + AMS** | Tested on Bambu Lab P2S + AMS 2 Pro (`0.4 mm` nozzle); adaptable to X1/P1/A1 | [bambulab.com](https://bambulab.com) |
-| **Bambu CLI (from Printing Press)** | Local LAN MQTT/FTPS printer telemetry, live AMS slot colors/grams, and runway verification | [mvanhorn/printing-press-library](https://github.com/mvanhorn/printing-press-library) (`bambu` / `bambu-pp-cli`) |
-| **Bambu Studio** | Desktop slicer + headless CLI (`--slice 0 --export-3mf`) | [bambulab.com/en/download/studio](https://bambulab.com/en/download/studio) |
-| **Python 3.9+** | Runs all core scripts (`scripts/bambu_*.py`) with **zero pip dependencies** | System Python or Homebrew |
-| **`cua-driver`** *(macOS, for automated sending)* | Zero-focus-stealing background GUI automation for Bambu Studio camera check, AMS assignment, and Send | `cua-driver` CLI |
+| Bambu Lab Printer + AMS | Tested on Bambu Lab P2S + AMS 2 Pro (`0.4 mm` nozzle); adaptable to X1, P1, and A1 | [bambulab.com](https://bambulab.com) |
+| Bambu CLI (from Printing Press) | Local LAN MQTT/FTPS printer telemetry, live AMS slot colors and grams, and runway checks | [mvanhorn/printing-press-library](https://github.com/mvanhorn/printing-press-library) (`bambu` / `bambu-pp-cli`) |
+| Bambu Studio | Desktop slicer and headless CLI (`--slice 0 --export-3mf`) | [bambulab.com/en/download/studio](https://bambulab.com/en/download/studio) |
+| Python 3.9+ | Runs all core scripts (`scripts/bambu_*.py`) with zero pip dependencies | System Python or Homebrew |
+| `cua-driver` (macOS, optional for automated sending) | Background GUI automation for Bambu Studio camera check, AMS assignment, and Send | `cua-driver` CLI |
 
-### Optional: 3D CAD Authoring Libraries (for custom scripts & `examples/`)
-Only needed if you author custom parametric CAD or HueForge heightfields in Python (not required for `scripts/bambu_*.py`):
+### Optional 3D CAD authoring libraries
+
+Install these only if you run `cad_lib/`, `examples/`, or write custom parametric CAD and HueForge scripts in Python:
 
 ```bash
 python3 -m venv .venv3d
@@ -69,51 +94,58 @@ pip install -r requirements-cad.txt
 
 See [requirements-cad.txt](requirements-cad.txt) (`numpy`, `Pillow`, `scipy`, `scikit-image`, `shapely`, `trimesh`, `manifold3d`).
 
----
-
 ## Quickstart
 
 ### 1. Clone and install
+
 ```bash
 git clone https://github.com/mvanhorn/panda-panda-panda.git
 cd panda-panda-panda
 ./install.sh
 ```
 
-`install.sh` copies the pure-stdlib scripts and P2S template into `~/.panda-panda-panda/` and installs the `panda-panda-panda` agent skill for Claude Code (`~/.claude/skills/panda-panda-panda`) and Codex (`~/.codex/skills/panda-panda-panda`, if present).
+`install.sh` copies the pure-stdlib scripts, `cad_lib/`, and P2S template into `~/.panda-panda-panda/` and installs the `panda-panda-panda` agent skill for Claude Code (`~/.claude/skills/panda-panda-panda`) and Codex (`~/.codex/skills/panda-panda-panda`, if present).
 
 ### 2. Verify your environment
+
 ```bash
 python3 scripts/bambu_preflight.py doctor
 ```
 
-Expected output: `"verdict": "OK"` with `bambu_cli`, `bambu_studio`, and `cua_driver` detected.
+Expected output is `"verdict": "OK"` with `bambu_cli`, `bambu_studio`, and `cua_driver` detected.
 
-### 3. Inspect your live printer & AMS spools
+### 3. Inspect live printer and AMS spools
+
 ```bash
 python3 scripts/bambu_preflight.py status
 # Optional LAN IP fallback if local SSDP misses:
 BAMBU_HOST=<your-printer-lan-ip> python3 scripts/bambu_preflight.py status
 ```
 
-### 4. Pack, inspect, and slice a `.3mf` plate
+### 4. Pack, audit, inspect, and slice a `.3mf` plate
+
 ```bash
-# 1. Pack from a JSON manifest
+# 1. Pack from a JSON manifest (with optional mode, material, and hardware pause heights)
 python3 scripts/bambu_3mf_pack.py pack \
   --manifest plate_manifest.json \
+  --mode functional \
+  --material pla \
+  --pause-z 6.4 \
   --output out/plate.3mf
 
 # 2. Audit presets, parent extruders, flush floor, Prime Tower, and >=6mm spacing
 python3 scripts/bambu_3mf_pack.py audit --input out/plate.3mf
 
-# 3. Inspect watertightness, Z=0 contact, render 4-angle turnaround PNG + SHA-256 receipt
+# 3. Run all 12 FDM physics checks, render PNG preview, and bind a SHA-256 receipt
 python3 scripts/bambu_cad_preview.py inspect \
   --input out/plate.3mf \
   --profile standard \
-  --out-png out/cad_turnaround.png \
+  --material pla \
+  --views operator \
+  --out-png out/cad_operator.png \
   --receipt out/cad-preview-receipt.json
 
-# 4. Run zero-warning Bambu Studio CLI slice + live AMS runway check
+# 4. Run zero-warning Bambu Studio CLI slice and live AMS runway check
 python3 scripts/bambu_slice_gate.py slice \
   --input out/plate.3mf \
   --outputdir out/slice \
@@ -121,16 +153,107 @@ python3 scripts/bambu_slice_gate.py slice \
   --check-runway
 ```
 
----
+## CAD inspection, fit testing, and local viewer
 
-## Starter Examples
+### Cross-sections and baseline acceptance
 
-- **[examples/hueforge_oil_painting_starter.py](examples/hueforge_oil_painting_starter.py):** Turn any image into a `0.08 mm` 4-slab HueForge ("oil painting") relief tile with Beer-Lambert optical preview, watertight `.npz` meshes, and a ready-to-pack `.3mf` manifest.
-- **[examples/mx_clicker_plaque_starter.py](examples/mx_clicker_plaque_starter.py):** Parametric Cherry/OUTEMU MX mechanical switch clicker wall plaque frame (`140 × 176 mm`, `14.10 × 14.10 mm` snap socket, top keyhole hanger + 4 Command-strip corner recesses, raised customizable banner text, and matching sculpted MX keycap).
+Slice any `.3mf`, `.stl`, or `.npz` at an exact plane to inspect internal pockets, counterbore roofs, or magnet cavities, or accept known intentional findings with `--accept`:
 
----
+```bash
+python3 scripts/bambu_cad_preview.py inspect \
+  --input out/plate.3mf \
+  --cut z=5.0 \
+  --out-png out/section_z5.png \
+  --accept overhang=1
+```
 
-## Repository Layout
+### Interactive offline WebGL2 viewer
+
+Inspect any mesh alongside its findings receipt in a local browser tab, or attach a parametric Python script (`def build(out_path=..., ...):`) to rebuild on the fly from auto-generated sliders and dropdowns:
+
+```bash
+# Inspect a packed .3mf with AMS colors, clipping slider, and clickable finding pins
+python3 scripts/bambu_viewer.py serve \
+  --input out/plate.3mf \
+  --findings out/cad-preview-receipt.json \
+  --open
+
+# Live parametric mode: edits parameters in the browser and re-runs build()
+python3 scripts/bambu_viewer.py serve \
+  --script my_part.py \
+  --fn build \
+  --open
+```
+
+### Measurement ledger and tolerance coupons
+
+Look up standard hardware dimensions, record caliper measurements, print a 5-step labeled fit coupon, and store the winning tolerance for future prints:
+
+```bash
+# Look up ISO fasteners, printed fit clearances, or hardware specs
+python3 scripts/bambu_measurements.py lookup --category fastener --key M3
+python3 scripts/bambu_measurements.py lookup --category hardware --key magnet_6x3
+
+# Record a provisional clearance in your project ledger
+python3 scripts/bambu_measurements.py record \
+  --file out/measurements.json \
+  --name magnet_clearance \
+  --mm 0.2 \
+  --how "fit table" \
+  --provisional
+
+# Generate a 5-step labeled bore, slot, or peg tolerance coupon STL
+python3 scripts/bambu_fit_test.py \
+  --kind bore \
+  --nominal-mm 6.0 \
+  --start-clearance 0.2 \
+  --step 0.1 \
+  --output out/magnet_bore_coupon.stl
+
+# After printing and testing, confirm the winning clearance into empirical history
+python3 scripts/bambu_measurements.py confirm \
+  --file out/measurements.json \
+  --name magnet_clearance \
+  --chosen-mm 0.3 \
+  --printer P2S \
+  --material pla \
+  --nozzle 0.4
+```
+
+### Composable `cad_lib/` primitives
+
+When authoring functional parts in Python (with `requirements-cad.txt` installed), `cad_lib/` exports print-ready `manifold3d` building blocks:
+
+```python
+from cad_lib import (
+    counterbore,
+    nut_pocket,
+    horizontal_hole,
+    magnet_pocket,
+    keyhole_hanger,
+    mx_switch_cutout,
+    snap_arm,
+    corbel,
+    stand_tilted,
+    render_text_solid,
+    apply_color_region,
+    grille_cutout,
+    export_multicolor_manifest,
+)
+```
+
+Counterbores add a single-layer sacrificial bridge so screw pockets print clean without supports, horizontal holes wider than `16 mm` add a 30-degree self-supporting roof crown, magnet pockets support both press-fit and mid-print embedded cavities, snap arms check material strain limits, and `apply_color_region` applies non-coplanar boolean offsets so Bambu Studio never chokes on overlapping multi-color faces.
+
+## Starter examples
+
+- [examples/hueforge_oil_painting_starter.py](examples/hueforge_oil_painting_starter.py): Turn any image into a `0.08 mm` 4-slab HueForge ("oil painting") relief tile with Beer-Lambert optical preview, watertight `.npz` meshes, and a ready-to-pack `.3mf` manifest.
+- [examples/mx_clicker_plaque_starter.py](examples/mx_clicker_plaque_starter.py): Parametric Cherry/OUTEMU MX mechanical switch clicker wall plaque frame (`140 x 176 mm`, `14.10 x 14.10 mm` snap socket, top keyhole hanger, 4 Command-strip corner recesses, raised banner text, and matching sculpted MX keycap).
+
+## Agent skill
+
+Running `./install.sh` installs the `panda-panda-panda` skill for Claude Code and Codex. It routes natural-language requests through eight verbs (`status`, `concept`, `build`, `pack`, `slice`, `print`, `troubleshoot`, `doctor`), wires each step to the scripts in `scripts/`, and includes physical recovery runbooks for AMS feeder overloads (`0700-8006`, `0700-8007`, `0700-8010`), 30-second AMS 2 Pro spool swaps, and tight print-in-place flexi joints.
+
+## Repository layout
 
 ```text
 panda-panda-panda/
@@ -138,14 +261,14 @@ panda-panda-panda/
 ├── LICENSE
 ├── assets/
 │   └── boop-clicker-demo.gif                   # One-shotted Miso Boop clicker plaque demo
-├── install.sh                                  # Installs scripts, template, and agent skill
+├── install.sh                                  # Installs scripts, cad_lib, template, and agent skill
 ├── requirements-cad.txt                        # Optional Python 3D CAD authoring deps
 ├── data/
 │   └── bambu_p2s_project_settings_template.json
 ├── scripts/                                    # Pure Python 3.9+ stdlib (zero pip deps)
 │   ├── bambu_preflight.py                      # doctor, live AMS status + missed-RFID decoding, runway
 │   ├── bambu_3mf_pack.py                       # .3mf packager (auto-brim, modes, pause-z), paint remapper, auditor
-│   ├── bambu_cad_preview.py                    # 10-rule FDM physics linter + multi-view/cross-section PNG + SHA-256 receipt
+│   ├── bambu_cad_preview.py                    # 12-rule FDM physics linter + multi-view/cross-section PNG + SHA-256 receipt
 │   ├── bambu_slice_gate.py                     # Bambu Studio CLI zero-warning gate + slice_info.config parser
 │   ├── bambu_measurements.py                   # measurement provenance ledger, ISO/fit/hardware tables, empirical history
 │   ├── bambu_fit_test.py                       # 5-step labeled bore/slot/peg tolerance coupon STL generator
@@ -174,16 +297,14 @@ panda-panda-panda/
     └── test_repo_hygiene.py
 ```
 
----
-
-## Running Tests
+## Running tests
 
 ```bash
 python3 -m pytest -v
 ```
 
-All core script tests run offline using pure Python stdlib fixtures (no printer or Bambu Studio installation required in CI).
+All core script tests run offline using pure Python stdlib fixtures (no printer or Bambu Studio installation required). The `cad_lib/` test suite runs automatically when `manifold3d` and the optional CAD libraries from `requirements-cad.txt` are installed.
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT. See [LICENSE](LICENSE).
