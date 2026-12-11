@@ -1,7 +1,7 @@
 ---
 name: panda-panda-panda
 description: "End-to-end Bambu Lab multi-color 3D printing orchestrator backed by deterministic preflight, HueForge oil-painting relief workflows, .3mf packaging, CAD preview receipts, CLI zero-warning slice gates, and stealth background sending. Dynamically discovers live printer and AMS spool state (including missed-RFID seated spools), enforces physical FDM quality gates, verifies zero-warning Bambu Studio CLI slicing with SHA-256 receipts and AMS runway checks, and provides physical recovery runbooks for AMS tangles and tight flexi joints."
-argument-hint: "<status|concept|build|pack|slice|print|troubleshoot|doctor> [target] [--profile standard|detailed-character|simple-block] [--preset <p2s-preset>] [--host <lan-ip>] [--skip-cad-receipt]"
+argument-hint: "<status|concept|build|pack|slice|print|guide|troubleshoot|doctor> [target] [--profile standard|detailed-character|simple-block] [--preset <p2s-preset>] [--host <lan-ip>] [--skip-cad-receipt]"
 allowed-tools: "Bash(python3 *), Bash(open *), Read, Write, Edit"
 ---
 
@@ -18,7 +18,8 @@ Run verified, multi-color Bambu Lab 3D printing workflows from live AMS discover
 5. Visually inspect every packed `.3mf` and bind a SHA-256 receipt before slicing. Run `bambu_cad_preview.py inspect` on the packed `.3mf` to run all FDM physics checks (`solids`, `mesh`, `build_volume`, `floating`, `overhang`, `min_wall`, `hole_ceiling`, `warp_risk`, `stability`, `pin`, and height floor), render multi-angle / cross-section (`--views operator`, `--cut AXIS=MM`) PNGs, and write `cad-preview-receipt.json`. Use `bambu_measurements.py` + `bambu_fit_test.py` for real caliper provenance and stepped tolerance calibration, and `bambu_viewer.py serve` for offline interactive WebGL inspection.
 6. Gate every print with zero-warning Bambu Studio CLI slicing and AMS runway checks. Run `bambu_slice_gate.py slice` (passing a bare relative filename to `--export-3mf`), verify `return_code == 0`, `warning_message == ""`, matching CAD receipt SHA-256, extracted `plate_1.png`, real `slice_info.config` time/weight, and sufficient AMS runway before opening the GUI.
 7. Never send to an unverified bed, mis-mapped AMS slot, or steal desktop focus. Check the live printer bed camera before sending, reuse a single Bambu Studio instance with `open -g -a BambuStudio` (never `open -n`), assign any physically-seated missed-RFID slots (`needs_manual_assignment: true`) in the Device tab before opening Send, verify target printer name and exact 1-to-1 AMS slot mapping in the Send dialog screenshot, and confirm `state: RUNNING` with `print_error: 0` afterward.
-8. Never yank loaded filament out of a clamped AMS feeder funnel on overload errors (`0700-8006`, `0700-8007`, `0700-8010`). Relieve tension by rotating the spool backward, free any pinched strand from the spool-flange crack, check the two-piece refill spool lock, close the lid, and Resume.
+8. Generate an inline animated assembly or disconnect guide after every print that needs post-print steps. Right after confirming `state == "RUNNING"`, run `bambu_guide.py inspect-steps` on the printed `.3mf`. Whenever `needs_guide == true` (multi-part assembly, supports, brims, stabilizer fins, `pause_z` inserts, or flexi joints) — or whenever the user asks how to assemble or disconnect parts during `troubleshoot` — generate a 24fps looping studio GIF via image generation + `bambu_guide.py animate-studio` + `bambu_guide.py render-html` (falling back to offline 60fps WebGL2 via `bambu_guide.py render-webgl` if image generation or `ffmpeg` is unavailable) and render it inline in T3 via `html_preview` -> `html_render`.
+9. Never yank loaded filament out of a clamped AMS feeder funnel on overload errors (`0700-8006`, `0700-8007`, `0700-8010`). Relieve tension by rotating the spool backward, free any pinched strand from the spool-flange crack, check the two-piece refill spool lock, close the lid, and Resume.
 
 ## Start here
 
@@ -35,14 +36,15 @@ Match the user's request to a canonical verb and execute the corresponding secti
 | `build` | Author HueForge oil-painting tiles or CAD/mesh geometry enforcing physical quality tolerances | Local files only |
 | `pack` | Assemble, remap `paint_color`, and audit a P2S `.3mf` plate with bed/Prime Tower collision checks | Local files only |
 | `slice` | Run post-pack CAD preview receipt + Bambu Studio CLI zero-warning slice + AMS runway gate | Local files only |
-| `print` | Verify bed camera clear, assign missed-RFID slots if needed, send silently via single-instance Bambu Studio, confirm `RUNNING` | Yes |
-| `troubleshoot` | Guided recovery for AMS tangles/overloads, missed-RFID mapping, spool swaps, or tight flexi joints | Guided physical / resume |
+| `print` | Verify bed camera clear, assign missed-RFID slots if needed, send silently via single-instance Bambu Studio, confirm `RUNNING`, then auto-show inline animated assembly/disconnect guide if needed | Yes |
+| `guide` | Generate looping HD studio GIFs (or offline 60fps WebGL2 3D fallback) for assembly or disconnecting supports/fins/brims/flexi joints and render inline in T3 HTML | Local files only |
+| `troubleshoot` | Guided recovery (with inline animated disconnect GIFs when helpful) for AMS tangles/overloads, missed-RFID mapping, spool swaps, standing supports, or tight flexi joints | Guided physical / resume |
 | `doctor` | Check `bambu` CLI, Bambu Studio CLI, `cua-driver`, and optional 3D Python libs | No |
 
 ## References
 
 - `references/host-adapter.md` — Script/run-dir resolution, stealth background Bambu Studio interaction, wide-window Device-tab AMS assignment, and dynamic button measurement.
-- `references/workflow.md` — Step-by-step commands for all eight verbs wired 1-to-1 to `bambu_preflight.py`, `bambu_3mf_pack.py`, `bambu_cad_preview.py`, `bambu_slice_gate.py`, `bambu_measurements.py`, `bambu_fit_test.py`, and `bambu_viewer.py`.
+- `references/workflow.md` — Step-by-step commands for all nine verbs wired 1-to-1 to `bambu_preflight.py`, `bambu_3mf_pack.py`, `bambu_cad_preview.py`, `bambu_slice_gate.py`, `bambu_measurements.py`, `bambu_fit_test.py`, `bambu_viewer.py`, and `bambu_guide.py`.
 - `references/design-and-cad-rules.md` — HueForge ("oil painting") default recipe, Z-staggered selective HueForge, sculptural quality gates, non-coplanar boolean hygiene, hardware cavities, and preview honesty.
 - `references/slicing-and-ams.md` — Official P2S presets, parent extruder XML metadata, single-pass `paint_color` remapping, flush floors, Arachne guard, multi-set swap-sharing math, and missed-RFID decoding.
 - `references/troubleshooting.md` — Recovery runbooks for AMS feeder overloads, 30-second AMS 2 Pro spool swaps, hot-bed removal safety, tight flexi joints, and duplicate Bambu Studio cleanup.

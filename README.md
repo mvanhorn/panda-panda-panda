@@ -2,7 +2,7 @@
 
 Prompt-to-print multi-color Bambu Lab 3D printing toolkit and AI agent skill.
 
-Turn ideas, photos, and sketches into multi-color Bambu Lab 3D prints, including HueForge ("oil painting") optical filament reliefs, mechanical switch clicker plaques, and watertight multi-body CAD parts. The pipeline handles live AMS discovery, FDM physics linting, cross-section rendering, stepped fit-test coupons, local WebGL inspection, `.3mf` packing, zero-warning CLI slicing, and background sending on macOS.
+Turn ideas, photos, and sketches into multi-color Bambu Lab 3D prints, including HueForge ("oil painting") optical filament reliefs, mechanical switch clicker plaques, and watertight multi-body CAD parts. The pipeline handles live AMS discovery, FDM physics linting, cross-section rendering, stepped fit-test coupons, local WebGL inspection, `.3mf` packing, zero-warning CLI slicing, background sending on macOS, and animated post-print assembly and disconnect guides.
 
 > Wondering why it's called Panda Panda Panda? Listen to [this song](https://www.youtube.com/watch?v=E5ONTXHS2mM). 🐼
 
@@ -18,7 +18,7 @@ Here is a real example we one-shotted using this skill: a 4-spool HueForge ("oil
   <img src="assets/boop-clicker-demo.gif" alt="One-shotted Miso Boop for Good Luck 3D-printed clicker plaque demo" width="360" />
 </p>
 
-Built on a Bambu Lab P2S + AMS 2 Pro (`0.4 mm` nozzle). All seven core scripts under `scripts/` run on Python 3.9+ stdlib with zero pip dependencies.
+Built on a Bambu Lab P2S + AMS 2 Pro (`0.4 mm` nozzle). All eight core scripts under `scripts/` run on Python 3.9+ stdlib with zero pip dependencies.
 
 ## How the pipeline works
 
@@ -32,9 +32,9 @@ Panda Panda Panda turns those failures into automated checks before filament lea
    bambu_measurements.py             bambu_fit_test.py
             |                                 |
             v                                 v
-4. Stealth background send   <-   3. Pack, lint, view & slice
+4. Send & animated guide     <-   3. Pack, lint, view & slice
    Bambu Studio + cua-driver         bambu_3mf_pack.py
-                                     bambu_cad_preview.py + bambu_viewer.py
+   bambu_guide.py                    bambu_cad_preview.py + bambu_viewer.py
                                      bambu_slice_gate.py
 ```
 
@@ -69,6 +69,18 @@ When a tight fit matters, `bambu_fit_test.py` generates a pure-stdlib binary STL
 ### Stealth background sending on macOS
 
 The bundled agent skill reuses a single Bambu Studio window (`open -g -a BambuStudio`), verifies an empty build plate on the live printer camera, assigns any missed-RFID slots in the Device tab, checks exact 1-to-1 AMS mapping in the Send dialog, and confirms `state: RUNNING` with `print_error: 0` without stealing focus or moving your cursor.
+
+### Animated post-print assembly and disconnect guides
+
+Right after a print starts, `bambu_guide.py` inspects the sent `.3mf` for multi-part assembly steps, mid-print `--pause-z` hardware inserts, tree supports, outer brims, standing stabilizer fins, or print-in-place flexi joints. When post-print steps exist, it builds a looping 24fps HD GIF (or an offline 60fps WebGL2 3D fallback when running without image generation or `ffmpeg`) and displays it inline as an interactive HTML card with DO and AVOID callouts.
+
+<p align="center">
+  <img src="assets/bcst-assembly-guide.gif" alt="Looping animated studio guide showing 5-part BCST Swim Fast clicker plaque assembly" width="680" />
+</p>
+
+<p align="center">
+  <img src="assets/disconnect-supports-guide.gif" alt="Looping animated studio guide showing how to fold away standing stabilizer fins and tree supports without damaging thin parts" width="680" />
+</p>
 
 ## Requirements
 
@@ -244,6 +256,31 @@ from cad_lib import (
 
 Counterbores add two sacrificial bridge layers (requiring `depth > head_depth + 2 * layer_height`) so screw pockets print clean without supports, horizontal holes wider than `16 mm` add a 30-degree self-supporting roof crown, magnet pockets support both press-fit and mid-print embedded cavities, snap arms check material strain limits, and `apply_color_region` applies non-coplanar boolean offsets so Bambu Studio never chokes on overlapping multi-color faces.
 
+### Post-print assembly and disconnect guides
+
+Inspect any `.3mf` for assembly or support-removal steps, animate a dark-backdrop studio render into a looping 24fps GIF, wrap one or more GIFs in an inline HTML card, or build a zero-dependency 60fps WebGL2 fallback directly from the `.3mf`:
+
+```bash
+# Detect assembly, support, brim, stabilizer fin, or pause-z steps
+python3 scripts/bambu_guide.py inspect-steps --input out/plate.3mf
+
+# Animate a studio render into a looping 24fps HD GIF (requires ffmpeg + numpy/Pillow/scipy or uv)
+python3 scripts/bambu_guide.py animate-studio \
+  --image out/studio_exploded.jpg \
+  --mode exploded-assembly \
+  --output out/assembly_guide.gif
+
+# Wrap looping GIFs and DO/AVOID callouts in a theme-aware inline HTML card
+python3 scripts/bambu_guide.py render-html \
+  --spec out/guide_bundle.json \
+  --out-html out/guide.html
+
+# Offline zero-dependency fallback: live 60fps WebGL2 3D HTML directly from the .3mf
+python3 scripts/bambu_guide.py render-webgl \
+  --input out/plate.3mf \
+  --out-html out/guide_webgl.html
+```
+
 ## Starter examples
 
 - [examples/hueforge_oil_painting_starter.py](examples/hueforge_oil_painting_starter.py): Turn any image into a `0.08 mm` 4-slab HueForge ("oil painting") relief tile with Beer-Lambert optical preview, watertight `.npz` meshes, and a ready-to-pack `.3mf` manifest.
@@ -251,7 +288,7 @@ Counterbores add two sacrificial bridge layers (requiring `depth > head_depth + 
 
 ## Agent skill
 
-Running `./install.sh` installs the `panda-panda-panda` skill for Claude Code and Codex. It routes natural-language requests through eight verbs (`status`, `concept`, `build`, `pack`, `slice`, `print`, `troubleshoot`, `doctor`), wires each step to the scripts in `scripts/`, and includes physical recovery runbooks for AMS feeder overloads (`0700-8006`, `0700-8007`, `0700-8010`), 30-second AMS 2 Pro spool swaps, and tight print-in-place flexi joints.
+Running `./install.sh` installs the `panda-panda-panda` skill for Claude Code and Codex. It routes natural-language requests through nine verbs (`status`, `concept`, `build`, `pack`, `slice`, `print`, `guide`, `troubleshoot`, `doctor`), wires each step to the scripts in `scripts/`, displays animated assembly and disconnect guides automatically after prints with post-print steps, and includes physical recovery runbooks for AMS feeder overloads (`0700-8006`, `0700-8007`, `0700-8010`), 30-second AMS 2 Pro spool swaps, and tight print-in-place flexi joints.
 
 ## Repository layout
 
@@ -260,7 +297,9 @@ panda-panda-panda/
 ├── README.md
 ├── LICENSE
 ├── assets/
-│   └── boop-clicker-demo.gif                   # One-shotted Miso Boop clicker plaque demo
+│   ├── boop-clicker-demo.gif                   # One-shotted Miso Boop clicker plaque demo
+│   ├── bcst-assembly-guide.gif                 # Looping studio macro guide for BCST Swim Fast assembly
+│   └── disconnect-supports-guide.gif           # Looping studio macro guide for removing standing fins & tree supports
 ├── install.sh                                  # Installs scripts, cad_lib, template, and agent skill
 ├── requirements-cad.txt                        # Optional Python 3D CAD authoring deps
 ├── data/
@@ -272,7 +311,8 @@ panda-panda-panda/
 │   ├── bambu_slice_gate.py                     # Bambu Studio CLI zero-warning gate + slice_info.config parser
 │   ├── bambu_measurements.py                   # measurement provenance ledger, ISO/fit/hardware tables, empirical history
 │   ├── bambu_fit_test.py                       # 5-step labeled bore/slot/peg tolerance coupon STL generator
-│   └── bambu_viewer.py                         # offline localhost WebGL2 3D viewer (AMS colors, cut slider, finding pins)
+│   ├── bambu_viewer.py                         # offline localhost WebGL2 3D viewer (AMS colors, cut slider, finding pins)
+│   └── bambu_guide.py                          # post-print animated GIF & inline HTML assembly/disconnect guide generator
 ├── cad_lib/                                    # Optional composable manifold3d CAD primitives (requirements-cad.txt)
 │   ├── fasteners.py                            # sacrificial-bridge counterbores, hex nut pockets, roofed horizontal holes
 │   ├── hardware.py                             # press-fit/embedded magnets, wall keyholes, Cherry MX cutouts

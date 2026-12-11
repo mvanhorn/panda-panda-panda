@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import shutil
 import stat
 import struct
 import sys
@@ -20,6 +22,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 import bambu_3mf_pack  # noqa: E402
 import bambu_cad_preview  # noqa: E402
 import bambu_fit_test  # noqa: E402
+import bambu_guide  # noqa: E402
 import bambu_measurements  # noqa: E402
 import bambu_preflight  # noqa: E402
 import bambu_slice_gate  # noqa: E402
@@ -1359,3 +1362,271 @@ async function waitUntil(pred, label, timeoutMs = 10000) {{
         server.server_close()
         if state.get("_tmp_dir") is not None:
             state["_tmp_dir"].cleanup()
+
+
+def test_guide_inspect_steps_detects_supports_brim_pause_and_multipart(tmp_path: Path) -> None:
+    # 1. Single plain box -> needs_guide == False
+    box_stl = _make_box_stl(tmp_path / "box.stl", 20.0, 20.0, 10.0)
+    manifest_plain = tmp_path / "plain.json"
+    manifest_plain.write_text(
+        json.dumps({
+            "preset": "0.20mm Standard @BBL P2S",
+            "objects": [{"name": "PlainBox", "parts": [{"source": str(box_stl), "extruder": 1}]}],
+        }),
+        encoding="utf-8",
+    )
+    plain_3mf = tmp_path / "plain.3mf"
+    bambu_3mf_pack.pack_from_manifest(manifest_plain, plain_3mf, auto_brim=False)
+    res_plain = bambu_guide.inspect_steps(plain_3mf)
+    assert res_plain["needs_guide"] is False
+    assert res_plain["triggers"] == []
+
+    # 2. Multi-object + supports + outer brim + pause_z -> needs_guide == True with all triggers
+    cap_stl = _make_box_stl(tmp_path / "cap.stl", 12.0, 12.0, 8.0)
+    manifest_complex = tmp_path / "complex.json"
+    manifest_complex.write_text(
+        json.dumps({
+            "preset": "0.16mm High Quality @BBL P2S",
+            "project_overrides": {"enable_support": "1", "brim_type": "outer_only"},
+            "objects": [
+                {"name": "PlaqueFrame", "xy_center": [90.0, 128.0], "parts": [{"source": str(box_stl), "extruder": 3}]},
+                {"name": "SwimCap", "xy_center": [170.0, 128.0], "parts": [{"source": str(cap_stl), "extruder": 4}]},
+            ],
+        }),
+        encoding="utf-8",
+    )
+    complex_3mf = tmp_path / "complex.3mf"
+    bambu_3mf_pack.pack_from_manifest(manifest_complex, complex_3mf, pause_z=[6.4], auto_brim=False)
+    res_complex = bambu_guide.inspect_steps(complex_3mf)
+    assert res_complex["needs_guide"] is True
+    for expected in ("pause_z", "multi_part_assembly", "tree_supports", "brim"):
+        assert expected in res_complex["triggers"], f"Missing trigger {expected} in {res_complex['triggers']}"
+    assert res_complex["pause_z"] == [6.4]
+    asm_steps = [s for s in res_complex["steps"] if s["kind"] == "assembly"]
+    assert asm_steps and "super glue" in asm_steps[0]["do"].lower()
+    assert "assembly" in res_complex["studio_prompts"]
+    assert "disconnect" in res_complex["studio_prompts"]
+
+
+    # 3. Brim-only and sacrificial-bridge-only triggers must still produce studio_prompts["disconnect"]
+    manifest_brim = tmp_path / "brim.json"
+    manifest_brim.write_text(
+        json.dumps({
+            "preset": "0.20mm Standard @BBL P2S",
+            "project_overrides": {"brim_type": "outer_only"},
+            "objects": [{"name": "BrimPart", "parts": [{"source": str(box_stl), "extruder": 1}]}],
+        }),
+        encoding="utf-8",
+    )
+    brim_3mf = tmp_path / "brim.3mf"
+    bambu_3mf_pack.pack_from_manifest(manifest_brim, brim_3mf, auto_brim=False)
+    res_brim = bambu_guide.inspect_steps(brim_3mf)
+    assert res_brim["needs_guide"] is True
+    assert res_brim["triggers"] == ["brim"]
+    assert "disconnect" in res_brim["studio_prompts"]
+
+    manifest_bridge = tmp_path / "bridge.json"
+    manifest_bridge.write_text(
+        json.dumps({
+            "preset": "0.20mm Standard @BBL P2S",
+            "sacrificial_bridge": True,
+            "objects": [{"name": "BridgePart", "parts": [{"source": str(box_stl), "extruder": 1}]}],
+        }),
+        encoding="utf-8",
+    )
+    res_bridge = bambu_guide.inspect_steps(plain_3mf, manifest_path=manifest_bridge)
+    assert res_bridge["needs_guide"] is True
+    assert res_bridge["triggers"] == ["sacrificial_bridge"]
+    assert "disconnect" in res_bridge["studio_prompts"]
+
+    # 4. Explicit per-step glue: false must NOT inherit project-wide glue
+    manifest_dry_step = tmp_path / "dry_step.json"
+    manifest_dry_step.write_text(
+        json.dumps({
+            "preset": "0.16mm High Quality @BBL P2S",
+            "glue": "gel CA super glue",
+            "assembly_steps": [
+                {"title": "Snap MX switch", "glue": False, "do": "Press switch straight into socket dry."},
+                {"title": "Seat swimmer tile", "do": "Drop tile into pocket."},
+            ],
+            "objects": [{"name": "Frame", "parts": [{"source": str(box_stl), "extruder": 3}]}],
+        }),
+        encoding="utf-8",
+    )
+    res_dry = bambu_guide.inspect_steps(plain_3mf, manifest_path=manifest_dry_step)
+    assert res_dry["steps"][0]["glue"] is None
+    assert "glue" not in res_dry["steps"][0]["do"].lower()
+    assert res_dry["steps"][1]["glue"] == "gel CA super glue"
+    assert "gel ca super glue" in res_dry["steps"][1]["do"].lower()
+
+
+def test_guide_render_html_t3_contract_and_webgl_fallback(tmp_path: Path) -> None:
+    gif1 = tmp_path / "step1.gif"
+    gif2 = tmp_path / "step2.gif"
+    tiny_gif = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff!\xf9\x04\x01\x00\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;"
+    gif1.write_bytes(tiny_gif)
+    gif2.write_bytes(tiny_gif)
+
+    spec = {
+        "title": "BCST Plaque <Guide>",
+        "tabs": [
+            {"label": "1. Assemble", "gif": str(gif1), "do": "Press straight down.", "avoid": "Do not </script> twist."},
+            {"label": "2. Disconnect", "gif": str(gif2), "tone": "warn", "do": "Fold fin outward.", "avoid": "No side pry."},
+        ],
+    }
+    out_html = tmp_path / "guide.html"
+    res = bambu_guide.render_html_guide(spec, out_html, embed_base64=False)
+    assert res["verdict"] == "OK"
+    assert res["tab_count"] == 2
+    html_text = out_html.read_text(encoding="utf-8")
+    # T3 html_render contract checks
+    assert re.search(r"\b\d+(?:\.\d+)?vh\b", html_text, re.I) is None
+    assert "height: 100%" not in html_text.lower()
+    assert "background: transparent" in html_text
+    assert "--foreground" in html_text
+    assert str(gif1.resolve()) in html_text
+    assert str(gif2.resolve()) in html_text
+    # XSS / script-breakout escaping
+    assert "BCST Plaque &lt;Guide&gt;" in html_text
+    assert "Do not <\\/script> twist." in html_text
+
+    # --embed-base64 mode
+    out_b64 = tmp_path / "guide_b64.html"
+    bambu_guide.render_html_guide(spec, out_b64, embed_base64=True)
+    assert "data:image/gif;base64,R0lGODlh" in out_b64.read_text(encoding="utf-8")
+
+    # Offline WebGL2 fallback from a real .3mf with slot 3 color (#0A2989 -> [10, 41, 137]), multiple steps, and explicit assembly_offsets
+    box_stl = _make_box_stl(tmp_path / "box.stl", 24.0, 24.0, 12.0)
+    cap_stl = _make_box_stl(tmp_path / "cap.stl", 10.0, 10.0, 6.0)
+    m_path = tmp_path / "m.json"
+    m_path.write_text(
+        json.dumps({
+            "preset": "0.20mm Standard @BBL P2S",
+            "project_overrides": {
+                "enable_support": "1",
+                "brim_type": "outer_only",
+                "filament_colour": ["#FFFFFF", "#C12E1F", "#0A2989", "#FF6A13"],
+            },
+            "objects": [
+                {"name": "Frame", "xy_center": [90.0, 128.0], "parts": [{"source": str(box_stl), "extruder": 3}]},
+                {"name": "Cap", "xy_center": [170.0, 128.0], "parts": [{"source": str(cap_stl), "extruder": 4}]},
+            ],
+        }),
+        encoding="utf-8",
+    )
+    p3mf = tmp_path / "plate.3mf"
+    bambu_3mf_pack.pack_from_manifest(m_path, p3mf, pause_z=[5.0], auto_brim=False)
+    out_gl = tmp_path / "guide_webgl.html"
+    res_gl = bambu_guide.render_webgl_guide(p3mf, out_gl, manifest_path=m_path)
+    assert res_gl["verdict"] == "OK"
+    assert res_gl["object_count"] == 2
+    assert res_gl["step_count"] == 4
+    assert res_gl["has_explicit_assembly"] is False
+    gl_text = out_gl.read_text(encoding="utf-8")
+    assert 'getContext("webgl2"' in gl_text
+    assert "background: transparent" in gl_text
+    assert 'id="stepTabs"' in gl_text
+    assert "<span>SEPARATE</span>" in gl_text
+    # Exact slot 3 (#0A2989 = [10, 41, 137]) and slot 4 (#FF6A13 = [255, 106, 19]) colors from tri_slots
+    assert "[10,41,137]" in gl_text
+    assert "[255,106,19]" in gl_text
+
+    # With explicit assembly_offsets -> switches honestly to ASSEMBLE mode, and omitted objects stay stationary ([0,0,0])
+    m_asm = tmp_path / "m_asm.json"
+    m_asm_data = json.loads(m_path.read_text(encoding="utf-8"))
+    m_asm_data["objects"].append(
+        {"name": "StationaryTrim", "xy_center": [90.0, 175.0], "parts": [{"source": str(cap_stl), "extruder": 1}]}
+    )
+    m_asm_data["assembly_offsets"] = {"Cap": [-80.0, 0.0, 12.0]}
+    m_asm.write_text(json.dumps(m_asm_data), encoding="utf-8")
+    p3mf_asm = tmp_path / "plate_asm.3mf"
+    bambu_3mf_pack.pack_from_manifest(m_asm, p3mf_asm, auto_brim=False)
+    out_gl_asm = tmp_path / "guide_webgl_asm.html"
+    res_gl_asm = bambu_guide.render_webgl_guide(p3mf_asm, out_gl_asm, manifest_path=m_asm)
+    assert res_gl_asm["has_explicit_assembly"] is True
+    gl_asm_text = out_gl_asm.read_text(encoding="utf-8")
+    assert "<span>ASSEMBLE</span>" in gl_asm_text
+    assert '"name":"StationaryTrim","moveVec":[0.0,0.0,0.0]' in gl_asm_text
+
+    # Verify _cluster_reduce_mesh converges within requested target_faces on a dense subdivided grid
+    grid_v = [(float(ix), float(iy), 0.0) for iy in range(25) for ix in range(25)]
+    grid_f = []
+    for iy in range(24):
+        for ix in range(24):
+            a = iy * 25 + ix
+            grid_f.append((a, a + 1, a + 26))
+            grid_f.append((a, a + 26, a + 25))
+    _, red_f, _ = bambu_guide._cluster_reduce_mesh(grid_v, grid_f, [1] * len(grid_f), target_faces=120)
+    assert 0 < len(red_f) <= 120
+
+
+def test_guide_animate_studio_fallback_when_ffmpeg_missing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    dummy = tmp_path / "studio.png"
+    dummy.write_bytes(b"\x89PNG\r\n\x1a\n")
+    orig_which = bambu_guide.shutil.which
+    monkeypatch.setattr(
+        bambu_guide.shutil,
+        "which",
+        lambda name, *a, **kw: None if name == "ffmpeg" else orig_which(name, *a, **kw),
+    )
+    res = bambu_guide.animate_studio(dummy, tmp_path / "out.gif")
+    assert res["verdict"] == "FALLBACK_WEBGL"
+
+
+def test_guide_animate_studio_executes_both_modes_end_to_end(tmp_path: Path) -> None:
+    import importlib.util
+
+    if shutil.which("ffmpeg") is None:
+        pytest.skip("ffmpeg not installed; skipping studio GIF worker test")
+    has_local = all(importlib.util.find_spec(m) is not None for m in ("numpy", "PIL", "scipy"))
+    if not has_local and shutil.which("uv") is None:
+        pytest.skip("optional imaging stack (numpy/PIL/scipy) and uv not installed")
+
+    # Build a synthetic dark-backdrop PNG (base blue block + floating orange block + amber side supports)
+    # using pure-stdlib PNG writer from bambu_cad_preview so the test itself needs zero third-party imports
+    w, h = 320, 180
+    rgb = bytearray([14, 18, 28] * (w * h))
+
+    def fill_rect(x0: int, y0: int, x1: int, y1: int, col: tuple[int, int, int]) -> None:
+        for y in range(max(0, y0), min(h, y1)):
+            row = y * w * 3
+            for x in range(max(0, x0), min(w, x1)):
+                idx = row + x * 3
+                rgb[idx] = col[0]
+                rgb[idx + 1] = col[1]
+                rgb[idx + 2] = col[2]
+
+    # Exploded assembly scene: base blue block at bottom, floating orange cap above it
+    fill_rect(100, 118, 220, 160, (18, 58, 168))
+    fill_rect(135, 32, 185, 68, (255, 112, 26))
+    asm_png = tmp_path / "asm.png"
+    bambu_cad_preview._write_rgb_png(asm_png, w, h, rgb)
+    out_asm = tmp_path / "asm.gif"
+    res_asm = bambu_guide.animate_studio(asm_png, out_asm, mode="exploded-assembly", fps=8, width=320)
+    assert res_asm["verdict"] == "OK"
+    raw_asm = out_asm.read_bytes()
+    assert raw_asm[:6] == b"GIF89a"
+    assert b"NETSCAPE2.0" in raw_asm
+
+    # Disconnect supports scene: center navy body + left & right amber standing supports
+    rgb2 = bytearray([24, 28, 36] * (w * h))
+    def fill_rect2(x0: int, y0: int, x1: int, y1: int, col: tuple[int, int, int]) -> None:
+        for y in range(max(0, y0), min(h, y1)):
+            row = y * w * 3
+            for x in range(max(0, x0), min(w, x1)):
+                idx = row + x * 3
+                rgb2[idx] = col[0]
+                rgb2[idx + 1] = col[1]
+                rgb2[idx + 2] = col[2]
+
+    fill_rect2(130, 40, 190, 155, (18, 58, 168))
+    fill_rect2(78, 55, 110, 155, (215, 155, 45))
+    fill_rect2(210, 55, 242, 155, (215, 155, 45))
+    disc_png = tmp_path / "disc.png"
+    bambu_cad_preview._write_rgb_png(disc_png, w, h, rgb2)
+    out_disc = tmp_path / "disc.gif"
+    res_disc = bambu_guide.animate_studio(disc_png, out_disc, mode="disconnect-supports", fps=8, width=320)
+    assert res_disc["verdict"] == "OK"
+    raw_disc = out_disc.read_bytes()
+    assert raw_disc[:6] == b"GIF89a"
+    assert b"NETSCAPE2.0" in raw_disc
