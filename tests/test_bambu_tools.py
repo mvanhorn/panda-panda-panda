@@ -1402,6 +1402,8 @@ def test_guide_inspect_steps_detects_supports_brim_pause_and_multipart(tmp_path:
     for expected in ("pause_z", "multi_part_assembly", "tree_supports", "brim"):
         assert expected in res_complex["triggers"], f"Missing trigger {expected} in {res_complex['triggers']}"
     assert res_complex["pause_z"] == [6.4]
+    asm_steps = [s for s in res_complex["steps"] if s["kind"] == "assembly"]
+    assert asm_steps and "super glue" in asm_steps[0]["do"].lower()
     assert "assembly" in res_complex["studio_prompts"]
     assert "disconnect" in res_complex["studio_prompts"]
 

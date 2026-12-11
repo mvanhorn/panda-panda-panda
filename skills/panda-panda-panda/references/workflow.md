@@ -129,7 +129,7 @@ Follow `references/troubleshooting.md` for AMS overloads (`0700-8006`/`8007`/`80
        --mode exploded-assembly \
        --output "$PPP_RUN_DIR/assembly_guide.gif"
      ```
-   - Wrap the GIF(s) and DO / AVOID callouts into T3-native interactive HTML:
+   - Wrap the GIF(s) and DO / AVOID callouts into T3-native interactive HTML (explicitly calling out where small dots of gel CA super glue go on flat inlays/trim strips vs dry snap-fit parts like MX switches and keycap stems):
      ```bash
      python3 "$SCRIPTS_ROOT/bambu_guide.py" render-html \
        --spec "$PPP_RUN_DIR/guide_bundle.json" \
