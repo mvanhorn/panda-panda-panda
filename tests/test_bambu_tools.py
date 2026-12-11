@@ -1121,19 +1121,32 @@ def test_clip_triangle_preserves_winding_for_all_vertex_rotations() -> None:
 
 
 def test_viewer_http_endpoints_and_parametric_rebuild(tmp_path: Path) -> None:
+    import re
+    import shutil
+    import subprocess
     import threading
+    import urllib.error
     import urllib.request
 
-    # Sibling helper module beside the parametric script + keyword-only + numeric Literal choices
+    # Sibling helper module beside the parametric script + keyword-only + numeric & boolean Literal choices
     (tmp_path / "sibling_helper.py").write_text("SCALE = 1.0\n", encoding="utf-8")
     part_script = tmp_path / "param_box.py"
     part_script.write_text(
         "from pathlib import Path\n"
         "from typing import Literal\n"
         "import sibling_helper\n"
-        "def build(out_path: Path, width: float = 20.0, *, count: int = 2, teeth: Literal[12, 24] = 12, hollow: bool = False):\n"
-        "    assert isinstance(teeth, int)\n"
-        "    hx = (width * sibling_helper.SCALE) / 2.0\n"
+        "def build(\n"
+        "    out_path: Path,\n"
+        "    width: float = 20.0,\n"
+        "    *,\n"
+        "    count: int = 2,\n"
+        "    teeth: Literal[12, 24] = 12,\n"
+        "    mirror: Literal[True, False] = True,\n"
+        "    hollow: bool = False,\n"
+        "):\n"
+        "    assert type(teeth) is int, f'expected int teeth, got {type(teeth)}'\n"
+        "    assert type(mirror) is bool, f'expected bool mirror, got {type(mirror)}'\n"
+        "    hx = (width * sibling_helper.SCALE + (2.0 if teeth == 24 else 0.0) + (0.0 if mirror else 4.0)) / 2.0\n"
         "    v = [(-hx,-10,0),(hx,-10,0),(hx,10,0),(-hx,10,0),(-hx,-10,10),(hx,-10,10),(hx,10,10),(-hx,10,10)]\n"
         "    tris = [(0,2,1),(0,3,2),(4,5,6),(4,6,7),(0,1,5),(0,5,4),(2,3,7),(2,7,6),(0,4,7),(0,7,3),(1,2,6),(1,6,5)]\n"
         "    lines = ['solid b']\n"
@@ -1146,9 +1159,11 @@ def test_viewer_http_endpoints_and_parametric_rebuild(tmp_path: Path) -> None:
 
     schema = bambu_viewer.extract_parametric_schema(part_script)
     kinds = {p["name"]: p["kind"] for p in schema}
-    assert kinds == {"width": "float", "count": "int", "teeth": "choice", "hollow": "bool"}
+    assert kinds == {"width": "float", "count": "int", "teeth": "choice", "mirror": "choice", "hollow": "bool"}
     teeth_param = next(p for p in schema if p["name"] == "teeth")
     assert teeth_param["choices"] == [12, 24]
+    mirror_param = next(p for p in schema if p["name"] == "mirror")
+    assert mirror_param["choices"] == [True, False]
 
     state = bambu_viewer.build_viewer_state(model_path=None, script_path=part_script)
     server = bambu_viewer.make_viewer_server(state, host="127.0.0.1", port=0)
@@ -1158,23 +1173,114 @@ def test_viewer_http_endpoints_and_parametric_rebuild(tmp_path: Path) -> None:
     try:
         html_body = urllib.request.urlopen(f"http://127.0.0.1:{port}/").read().decode("utf-8")
         assert "Panda Panda Panda" in html_body
-        assert "p.choices[Number(inp.value)]" in html_body
         scene_data = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{port}/api/scene").read().decode("utf-8"))
         assert scene_data["mesh"]["triangle_count"] == 12
         assert scene_data["mesh"]["bounds_max"][0] == pytest.approx(10.0)
 
-        req = urllib.request.Request(
-            f"http://127.0.0.1:{port}/api/rebuild",
-            data=json.dumps({"width": 36.0, "teeth": 24}).encode("utf-8"),
-            headers={"Content-Type": "application/json", "X-PPP-Token": state["csrf_token"]},
-            method="POST",
-        )
-        rebuilt = json.loads(urllib.request.urlopen(req).read().decode("utf-8"))
-        assert rebuilt["mesh"]["bounds_max"][0] == pytest.approx(18.0)
+        # Execute the real served viewer JS in Node against the live HTTP server to verify <select> onchange
+        # sends typed numeric (24) and boolean (false) Literal choices to /api/rebuild.
+        node_bin = shutil.which("node")
+        assert node_bin is not None, "node is required to exercise viewer dropdown JS handler"
+        script_match = re.search(r"<script>(.*?)</script>", html_body, re.S)
+        assert script_match is not None
+        viewer_js = script_match.group(1)
+        harness_js = f"""
+const BASE = "http://127.0.0.1:{port}";
+const sentPayloads = [];
+const realFetch = globalThis.fetch;
+globalThis.fetch = async (url, opts) => {{
+  const full = url.startsWith("http") ? url : BASE + url;
+  if (opts && opts.method === "POST" && url === "/api/rebuild") {{
+    sentPayloads.push(JSON.parse(opts.body));
+  }}
+  return realFetch(full, opts);
+}};
+function makeEl(tag) {{
+  return {{
+    tagName: tag.toUpperCase(),
+    children: [],
+    style: {{}},
+    value: "",
+    textContent: "",
+    innerHTML: "",
+    disabled: false,
+    checked: false,
+    selected: false,
+    clientWidth: 400,
+    clientHeight: 300,
+    width: 400,
+    height: 300,
+    appendChild(c) {{ this.children.push(c); return c; }},
+    addEventListener() {{}},
+    getContext() {{
+      return new Proxy({{}}, {{
+        get(_, prop) {{
+          if (prop === "getShaderParameter") return () => true;
+          if (prop === "getAttribLocation") return () => 0;
+          return () => ({{}});
+        }},
+      }});
+    }},
+  }};
+}}
+const byId = Object.fromEntries(
+  ["gl","meta","title","cutAxis","cutSlider","cutVal","paramsCard","paramsList","paramStatus","findingsList"]
+    .map(id => [id, makeEl("div")])
+);
+byId.cutAxis.value = "-1";
+globalThis.window = {{ devicePixelRatio: 1, addEventListener() {{}} }};
+globalThis.document = {{
+  getElementById(id) {{ return byId[id] || (byId[id] = makeEl("div")); }},
+  createElement(tag) {{ return makeEl(tag); }},
+}};
+globalThis.atob = (s) => Buffer.from(s, "base64").toString("binary");
+
+{viewer_js}
+
+(async () => {{
+  // Wait for init() fetch + renderParams
+  for (let i = 0; i < 40 && byId.paramsList.children.length === 0; i++) {{
+    await new Promise(r => setTimeout(r, 25));
+  }}
+  const selects = {{}};
+  for (const wrap of byId.paramsList.children) {{
+    const name = wrap.children[0].children[0].textContent;
+    const ctrl = wrap.children[1];
+    if (ctrl.tagName === "SELECT") selects[name] = ctrl;
+  }}
+  if (!selects.teeth || !selects.mirror) throw new Error("Missing Literal selects: " + Object.keys(selects));
+
+  // Change numeric Literal choice teeth: 12 -> 24
+  const opt24 = selects.teeth.children.find(o => o.textContent === "24");
+  selects.teeth.value = opt24.value;
+  selects.teeth.onchange();
+  for (let i = 0; i < 60 && sentPayloads.length < 1; i++) await new Promise(r => setTimeout(r, 25));
+  await new Promise(r => setTimeout(r, 150));
+
+  // Change boolean Literal choice mirror: true -> false
+  const optFalse = selects.mirror.children.find(o => o.textContent === "false");
+  selects.mirror.value = optFalse.value;
+  selects.mirror.onchange();
+  for (let i = 0; i < 60 && sentPayloads.length < 2; i++) await new Promise(r => setTimeout(r, 25));
+  await new Promise(r => setTimeout(r, 150));
+
+  if (byId.paramStatus.textContent) throw new Error("Rebuild error: " + byId.paramStatus.textContent);
+  console.log(JSON.stringify({{ sentPayloads }}));
+}})().catch(err => {{ console.error(err); process.exit(1); }});
+"""
+        proc = subprocess.run([node_bin, "-e", harness_js], capture_output=True, text=True, timeout=20, check=False)
+        assert proc.returncode == 0, f"Node harness failed: {proc.stderr}\n{proc.stdout}"
+        js_out = json.loads(proc.stdout.strip().splitlines()[-1])
+        payloads = js_out["sentPayloads"]
+        assert len(payloads) == 2
+        assert payloads[0]["teeth"] == 24 and type(payloads[0]["teeth"]) is int
+        assert payloads[1]["mirror"] is False and type(payloads[1]["mirror"]) is bool
+
+        # Live server scene now reflects teeth=24 (+2mm) and mirror=False (+4mm): width 20+2+4=26 -> max_x=13.0
+        updated_scene = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{port}/api/scene").read().decode("utf-8"))
+        assert updated_scene["mesh"]["bounds_max"][0] == pytest.approx(13.0)
 
         # Missing CSRF token -> 403
-        import urllib.error
-
         bad_req = urllib.request.Request(
             f"http://127.0.0.1:{port}/api/rebuild",
             data=json.dumps({"width": 36.0}).encode("utf-8"),
