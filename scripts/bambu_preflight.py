@@ -353,9 +353,14 @@ def run_doctor(cli_override: Optional[str] = None, studio_override: Optional[str
         "cua_driver": {"status": "ok" if cua_bin else "missing", "path": cua_bin},
     }
     optional_libs = {}
-    for mod in ("numpy", "PIL", "trimesh", "manifold3d"):
+    for mod in ("numpy", "PIL", "scipy", "trimesh", "manifold3d"):
         present = importlib.util.find_spec(mod) is not None
         optional_libs[mod] = "ok" if present else "optional_missing"
+
+    ffmpeg_bin = shutil.which("ffmpeg")
+    optional_media = {
+        "ffmpeg": {"status": "ok" if ffmpeg_bin else "optional_missing", "path": ffmpeg_bin},
+    }
 
     missing_core = [k for k, v in core.items() if v["status"] != "ok"]
     return {
@@ -363,6 +368,7 @@ def run_doctor(cli_override: Optional[str] = None, studio_override: Optional[str
         "missing_core": missing_core,
         "core": core,
         "optional_3d_libs": optional_libs,
+        "optional_media_tools": optional_media,
         "python_version": sys.version.split()[0],
     }
 

@@ -11,7 +11,7 @@ python3 "$SCRIPTS_ROOT/bambu_preflight.py" doctor
 ```
 
 - `verdict == "OK"` means `bambu` CLI, Bambu Studio CLI, and `cua-driver` are all present.
-- All seven `bambu_*.py` core scripts (`preflight`, `3mf_pack`, `cad_preview`, `slice_gate`, `measurements`, `fit_test`, `viewer`) run on pure Python 3.9+ stdlib with zero pip dependencies.
+- All eight `bambu_*.py` core scripts (`preflight`, `3mf_pack`, `cad_preview`, `slice_gate`, `measurements`, `fit_test`, `viewer`, `guide`) run on pure Python 3.9+ stdlib with zero pip dependencies.
 
 ## 2. `status` — Live printer and AMS discovery
 
@@ -102,7 +102,43 @@ Visually inspect both `$OUT_DIR/cad_turnaround.png` and `$OUT_DIR/plate_1.png` a
    - If any required slot has `needs_manual_assignment: true`, widen window (`1580 x 900`) and assign `Bambu PLA Basic` + color in `Device` tab.
    - Click `Slice plate`, click `Print plate`, verify printer name and exact 1-to-1 AMS slot mapping in the Send dialog screenshot, then click `Send`.
 4. Confirm `state == "RUNNING"` and `print_error == 0` via `bambu_preflight.py status`.
+5. Automatically run the post-print animated guide check on the sent `.3mf`:
+   ```bash
+   python3 "$SCRIPTS_ROOT/bambu_guide.py" inspect-steps --input "$PACKED_3MF"
+   ```
+   If `needs_guide == true` (multi-part assembly, tree supports, outer brim, standing stabilizer fins, `pause_z` inserts, or flexi joints), immediately execute Section 9 (`guide`) so the user sees the looping animated assembly/disconnect card inline right after the print starts.
 
 ## 8. `troubleshoot` — Physical and slicer recovery
 
-Follow `references/troubleshooting.md` for AMS overloads (`0700-8006`/`8007`/`8010`), missed-RFID mapping, safe AMS 2 Pro spool swaps, hot-bed removal safety, tight flexi joints, and duplicate Bambu Studio cleanup.
+Follow `references/troubleshooting.md` for AMS overloads (`0700-8006`/`8007`/`8010`), missed-RFID mapping, safe AMS 2 Pro spool swaps, hot-bed removal safety, tight flexi joints, and duplicate Bambu Studio cleanup. When the user asks how to remove standing supports, stabilizer fins, brims, or fused flexi joints, also run Section 9 (`guide`) to show the looping disconnect animation inline.
+
+## 9. `guide` — Post-print animated assembly and disconnect guides
+
+1. Inspect the `.3mf` (or pass `--manifest` when available):
+   ```bash
+   python3 "$SCRIPTS_ROOT/bambu_guide.py" inspect-steps \
+     --input "$PACKED_3MF" \
+     --manifest "$PLATE_MANIFEST"
+   ```
+2. Preferred high-res studio GIF mode (when image generation and `ffmpeg` are available):
+   - Generate a clean dark-backdrop exploded-assembly and/or standing-support disconnect studio render using `studio_prompts.assembly` / `studio_prompts.disconnect` from `inspect-steps`.
+   - Animate each render into a 24fps looping HD GIF:
+     ```bash
+     python3 "$SCRIPTS_ROOT/bambu_guide.py" animate-studio \
+       --image "$PPP_RUN_DIR/studio_exploded.jpg" \
+       --mode exploded-assembly \
+       --output "$PPP_RUN_DIR/assembly_guide.gif"
+     ```
+   - Wrap the GIF(s) and DO / AVOID callouts into T3-native interactive HTML:
+     ```bash
+     python3 "$SCRIPTS_ROOT/bambu_guide.py" render-html \
+       --spec "$PPP_RUN_DIR/guide_bundle.json" \
+       --out-html "$PPP_RUN_DIR/guide.html"
+     ```
+3. Offline zero-dependency fallback (when image generation or `ffmpeg` is unavailable):
+   ```bash
+   python3 "$SCRIPTS_ROOT/bambu_guide.py" render-webgl \
+     --input "$PACKED_3MF" \
+     --out-html "$PPP_RUN_DIR/guide.html"
+   ```
+4. Display inline per `references/host-adapter.md`: call `html_preview({ path })` to verify layout and read `contentHeight`, then call `html_render({ path, title, height: contentHeight })` (or embed Markdown `![Guide](/abs/path/assembly_guide.gif)` on hosts without `html_render`).

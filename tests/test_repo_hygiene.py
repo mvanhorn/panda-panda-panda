@@ -18,6 +18,7 @@ SCRIPTS = [
     REPO_ROOT / "scripts" / "bambu_measurements.py",
     REPO_ROOT / "scripts" / "bambu_fit_test.py",
     REPO_ROOT / "scripts" / "bambu_viewer.py",
+    REPO_ROOT / "scripts" / "bambu_guide.py",
 ]
 
 
@@ -59,3 +60,12 @@ def test_zero_hardcoded_private_lan_ips_or_serials() -> None:
 def test_install_sh_syntax() -> None:
     proc = subprocess.run(["bash", "-n", str(REPO_ROOT / "install.sh")], capture_output=True, text=True, check=False)
     assert proc.returncode == 0, proc.stderr
+
+
+def test_readme_guide_gifs_valid_gif89a() -> None:
+    for name in ("boop-clicker-demo.gif", "bcst-assembly-guide.gif", "disconnect-supports-guide.gif"):
+        p = REPO_ROOT / "assets" / name
+        assert p.is_file(), f"Missing asset: {p}"
+        raw = p.read_bytes()
+        assert raw[:6] == b"GIF89a", f"{name} is not a GIF89a animation"
+        assert len(raw) > 1024, f"{name} unexpectedly tiny"
