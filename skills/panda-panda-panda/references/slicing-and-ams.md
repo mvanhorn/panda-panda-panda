@@ -12,7 +12,7 @@ These rules encode Bambu Studio P2S `.3mf` internals, CLI slicing quirks, and mu
   - `0.24mm Standard @BBL P2S` (fast overnight multi-object plates and blocky voxel/relief builds)
   - `0.28mm Extra Draft @BBL P2S`
 - Never invent custom preset names that do not exist in Bambu Studio's system directory; Bambu Studio silently falls back to `0.20mm Standard` and drops your settings.
-- `bambu_3mf_pack.py` bundles a sanitized P2S `project_settings.config` template at `data/bambu_p2s_project_settings_template.json` (deployed to `~/.osc/data/bambu_p2s_project_settings_template.json` on install, overridable via `--template-3mf` or `--template-json`).
+- `bambu_3mf_pack.py` bundles a sanitized P2S `project_settings.config` template at `data/bambu_p2s_project_settings_template.json` (deployed to `~/.panda-panda-panda/data/bambu_p2s_project_settings_template.json` on install, overridable via `--template-3mf` or `--template-json`).
 - For 0.08 mm 100%-dense HueForge/color-blended flat slabs, set `sparse_infill_density: "100%"` and `sparse_infill_pattern: "alignedrectilinear"` (never `rectilinear`, which Bambu Studio flags/warns on at 100% density).
 
 ## 2. Parent `<object>` extruder metadata invariant

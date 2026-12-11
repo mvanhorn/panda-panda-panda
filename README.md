@@ -1,12 +1,24 @@
 # Panda Panda Panda
 
-**Prompt-to-print multi-color Bambu Lab 3D printing toolkit & AI agent skill.**
+Prompt-to-print multi-color Bambu Lab 3D printing toolkit and AI agent skill.
 
-Turn ideas, photos, and sketches into multi-color Bambu Lab 3D prints — including **HueForge ("oil painting") optical filament paintings**, mechanical switch clicker plaques, and watertight multi-body CAD models — backed by deterministic preflight, CAD inspection, CLI zero-warning slicing, and stealth background sending.
+Turn ideas, photos, and sketches into multi-color Bambu Lab 3D prints - including HueForge ("oil painting") optical filament paintings, mechanical switch clicker plaques, and watertight multi-body CAD models - backed by deterministic preflight, CAD inspection, CLI zero-warning slicing, and stealth background sending.
 
-> Built and battle-tested on a **Bambu Lab P2S + AMS 2 Pro** (`0.4 mm` nozzle), with pure Python 3.9+ stdlib gate scripts (zero pip dependencies required for preflight, packing, CAD turnaround rendering, or slicing gates).
+> Wondering why it's called Panda Panda Panda? Listen to [this song](https://www.youtube.com/watch?v=E5ONTXHS2mM). 🐼
 
-> **Wondering why it's called Panda Panda Panda?** Listen to [this song](https://www.youtube.com/watch?v=E5ONTXHS2mM). 🐼
+## The One Rule
+
+When my family got a 3D printer, I immediately made one rule: no printing anything basic and boring. Everything we print has to be creative, interesting, unique, and something no one else has ever printed before.
+
+If we want to print Sonic the Hedgehog, it has to be in a creative way - so the first Sonic we printed was holding a lacrosse stick, which my son Kane plays.
+
+Here is a real example we one-shotted using this skill: a 4-spool HueForge ("oil painting") wall plaque of our golden retriever Miso with a sculpted 3D nose button mounted on a clicky mechanical keyboard switch ("BOOP FOR GOOD LUCK"):
+
+<p align="center">
+  <img src="assets/boop-clicker-demo.gif" alt="One-shotted Miso Boop for Good Luck 3D-printed clicker plaque demo" width="360" />
+</p>
+
+> Built and battle-tested on a Bambu Lab P2S + AMS 2 Pro (`0.4 mm` nozzle), with pure Python 3.9+ stdlib gate scripts (zero pip dependencies required for preflight, packing, CAD turnaround rendering, or slicing gates).
 
 ---
 
@@ -123,6 +135,8 @@ python3 scripts/bambu_slice_gate.py slice \
 panda-panda-panda/
 ├── README.md
 ├── LICENSE
+├── assets/
+│   └── boop-clicker-demo.gif                   # One-shotted Miso Boop clicker plaque demo
 ├── install.sh                                  # Installs scripts, template, and agent skill
 ├── requirements-cad.txt                        # Optional Python 3D CAD authoring deps
 ├── data/
