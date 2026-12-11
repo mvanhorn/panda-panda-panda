@@ -102,9 +102,11 @@ Visually inspect both `$OUT_DIR/cad_turnaround.png` and `$OUT_DIR/plate_1.png` a
    - If any required slot has `needs_manual_assignment: true`, widen window (`1580 x 900`) and assign `Bambu PLA Basic` + color in `Device` tab.
    - Click `Slice plate`, click `Print plate`, verify printer name and exact 1-to-1 AMS slot mapping in the Send dialog screenshot, then click `Send`.
 4. Confirm `state == "RUNNING"` and `print_error == 0` via `bambu_preflight.py status`.
-5. Automatically run the post-print animated guide check on the sent `.3mf`:
+5. Automatically run the post-print animated guide check on the sent `.3mf` (passing `--manifest` whenever `PLATE_MANIFEST` is set):
    ```bash
-   python3 "$SCRIPTS_ROOT/bambu_guide.py" inspect-steps --input "$PACKED_3MF"
+   python3 "$SCRIPTS_ROOT/bambu_guide.py" inspect-steps \
+     --input "$PACKED_3MF" \
+     ${PLATE_MANIFEST:+--manifest "$PLATE_MANIFEST"}
    ```
    If `needs_guide == true` (multi-part assembly, tree supports, outer brim, standing stabilizer fins, `pause_z` inserts, or flexi joints), immediately execute Section 9 (`guide`) so the user sees the looping animated assembly/disconnect card inline right after the print starts.
 
@@ -114,11 +116,11 @@ Follow `references/troubleshooting.md` for AMS overloads (`0700-8006`/`8007`/`80
 
 ## 9. `guide` — Post-print animated assembly and disconnect guides
 
-1. Inspect the `.3mf` (or pass `--manifest` when available):
+1. Inspect the `.3mf` (passing `--manifest` whenever available):
    ```bash
    python3 "$SCRIPTS_ROOT/bambu_guide.py" inspect-steps \
      --input "$PACKED_3MF" \
-     --manifest "$PLATE_MANIFEST"
+     ${PLATE_MANIFEST:+--manifest "$PLATE_MANIFEST"}
    ```
 2. Preferred high-res studio GIF mode (when image generation and `ffmpeg` are available):
    - Generate a clean dark-backdrop exploded-assembly and/or standing-support disconnect studio render using `studio_prompts.assembly` / `studio_prompts.disconnect` from `inspect-steps`.
@@ -139,6 +141,7 @@ Follow `references/troubleshooting.md` for AMS overloads (`0700-8006`/`8007`/`80
    ```bash
    python3 "$SCRIPTS_ROOT/bambu_guide.py" render-webgl \
      --input "$PACKED_3MF" \
+     ${PLATE_MANIFEST:+--manifest "$PLATE_MANIFEST"} \
      --out-html "$PPP_RUN_DIR/guide.html"
    ```
 4. Display inline per `references/host-adapter.md`: call `html_preview({ path })` to verify layout and read `contentHeight`, then call `html_render({ path, title, height: contentHeight })` (or embed Markdown `![Guide](/abs/path/assembly_guide.gif)` on hosts without `html_render`).

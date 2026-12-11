@@ -243,12 +243,23 @@ def inspect_steps(input_path: Path, manifest_path: Optional[Path] = None) -> Dic
             f"Apple Hardware macro studio lighting, authentic satin PLA micro-layer texture, 16:9 horizontal, "
             f"no text labels, no arrows, no UI overlays."
         )
-    if has_supports or has_fins or has_flexi:
+    if has_supports or has_fins or has_flexi or has_brim or has_bridge:
+        removal_items: List[str] = []
+        if has_supports:
+            removal_items.append("branching amber/gold tree support pillars")
+        if has_fins:
+            removal_items.append("standing amber/gold breakaway stabilizer fins")
+        if has_brim:
+            removal_items.append("a thin amber/gold outer brim ring at the base")
+        if has_flexi:
+            removal_items.append("highlighted print-in-place articulated hinge seams")
+        if has_bridge:
+            removal_items.append("a thin two-layer sacrificial counterbore membrane ready to punch through")
+        removal_desc = ", ".join(removal_items)
         studio_prompts["disconnect"] = (
             f"Photorealistic 3/4 studio macro render on a dark slate workbench of the freshly 3D-printed PLA model "
-            f"({parts_desc}) with removable semi-translucent amber/gold standing supports and breakaway stabilizer "
-            f"fins cleanly separated to the left and right sides. Dramatic rim lighting separating amber removable "
-            f"supports from the main print, 16:9 horizontal, no hands, no text, no arrows, no UI overlays."
+            f"({parts_desc}) showing {removal_desc} clearly separated from the main body. Dramatic rim lighting "
+            f"separating amber removable material from the main print, 16:9 horizontal, no hands, no text, no arrows, no UI overlays."
         )
 
     return {
@@ -472,16 +483,130 @@ selectTab(0);
     }
 
 
+def _cluster_reduce_mesh(
+    verts: Sequence[Tuple[float, float, float]],
+    faces: Sequence[Tuple[int, int, int]],
+    tri_slots: Sequence[int],
+    target_faces: int,
+) -> Tuple[List[Tuple[float, float, float]], List[Tuple[int, int, int]], List[int]]:
+    """Surface-preserving Rossignac-Borrel spatial vertex clustering (collapses degenerate tris without punching holes)."""
+    if len(faces) <= target_faces or target_faces <= 0:
+        return list(verts), list(faces), list(tri_slots)
+
+    xs = [v[0] for v in verts]
+    ys = [v[1] for v in verts]
+    zs = [v[2] for v in verts]
+    span = max(max(xs) - min(xs), max(ys) - min(ys), max(zs) - min(zs), 1e-3)
+    # Choose voxel grid resolution proportional to sqrt(target_faces) so surface stays closed
+    grid_n = max(6, int(round(math.sqrt(max(12, target_faces) * 0.55))))
+    cell = span / float(grid_n)
+    x0, y0, z0 = min(xs), min(ys), min(zs)
+
+    cell_accum: Dict[Tuple[int, int, int], List[float]] = {}
+    cell_id: Dict[Tuple[int, int, int], int] = {}
+    v_to_new: List[int] = [0] * len(verts)
+    for idx, (vx, vy, vz) in enumerate(verts):
+        key = (int((vx - x0) / cell), int((vy - y0) / cell), int((vz - z0) / cell))
+        nid = cell_id.get(key)
+        if nid is None:
+            nid = len(cell_id)
+            cell_id[key] = nid
+            cell_accum[key] = [vx, vy, vz, 1.0]
+        else:
+            acc = cell_accum[key]
+            acc[0] += vx
+            acc[1] += vy
+            acc[2] += vz
+            acc[3] += 1.0
+        v_to_new[idx] = nid
+
+    new_verts: List[Tuple[float, float, float]] = [(0.0, 0.0, 0.0)] * len(cell_id)
+    for key, nid in cell_id.items():
+        acc = cell_accum[key]
+        inv = 1.0 / acc[3]
+        new_verts[nid] = (acc[0] * inv, acc[1] * inv, acc[2] * inv)
+
+    new_faces: List[Tuple[int, int, int]] = []
+    new_slots: List[int] = []
+    for fi, (a, b, c) in enumerate(faces):
+        na, nb, nc = v_to_new[a], v_to_new[b], v_to_new[c]
+        if na == nb or nb == nc or nc == na:
+            continue
+        new_faces.append((na, nb, nc))
+        new_slots.append(tri_slots[fi] if fi < len(tri_slots) else 1)
+
+    if not new_faces:
+        return list(verts), list(faces), list(tri_slots)
+    return new_verts, new_faces, new_slots
+
+
+def _pack_slot_chunks(
+    verts: Sequence[Tuple[float, float, float]],
+    faces: Sequence[Tuple[int, int, int]],
+    cx: float,
+    cy: float,
+    zmin: float,
+    quant_scale: float,
+    col: Tuple[int, int, int],
+) -> List[Dict[str, Any]]:
+    """Pack triangles into one or more uint16-safe WebGL draw chunks without dropping any faces."""
+    chunks: List[Dict[str, Any]] = []
+    v_map: Dict[int, int] = {}
+    compact_v: List[Tuple[float, float, float]] = []
+    compact_f: List[Tuple[int, int, int]] = []
+
+    def flush() -> None:
+        if not compact_f:
+            return
+        v_bytes = bytearray()
+        for vx, vy, vz in compact_v:
+            qx = max(-32767, min(32767, int(round(vx * quant_scale))))
+            qy = max(-32767, min(32767, int(round(vy * quant_scale))))
+            qz = max(-32767, min(32767, int(round(vz * quant_scale))))
+            v_bytes.extend(struct.pack("<hhh", qx, qy, qz))
+        f_bytes = bytearray()
+        for a, b, c in compact_f:
+            f_bytes.extend(struct.pack("<HHH", a, b, c))
+        chunks.append({
+            "v": base64.b64encode(bytes(v_bytes)).decode("ascii"),
+            "f": base64.b64encode(bytes(f_bytes)).decode("ascii"),
+            "c": list(col),
+        })
+
+    for f0, f1, f2 in faces:
+        if len(compact_v) >= 60000:
+            flush()
+            v_map.clear()
+            compact_v.clear()
+            compact_f.clear()
+        tri: List[int] = []
+        for vi in (f0, f1, f2):
+            ni = v_map.get(vi)
+            if ni is None:
+                ni = len(compact_v)
+                v_map[vi] = ni
+                vx, vy, vz = verts[vi]
+                compact_v.append((vx - cx, vy - cy, vz - zmin))
+            tri.append(ni)
+        compact_f.append((tri[0], tri[1], tri[2]))
+    flush()
+    return chunks
+
+
 def render_webgl_guide(
     input_path: Path,
     out_html: Path,
     title: Optional[str] = None,
     manifest_path: Optional[Path] = None,
-    max_total_faces: int = 18000,
+    max_total_faces: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Generate a zero-dependency offline 60fps WebGL2 interactive 3D guide from a .3mf/.stl/.npz."""
     in_path = Path(input_path).resolve()
     info = inspect_steps(in_path, manifest_path=manifest_path)
+    manifest: Dict[str, Any] = {}
+    if manifest_path is not None and Path(manifest_path).is_file():
+        manifest = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
+
     scene = bcp._load_scene(in_path)
     settings, _ = _extract_3mf_settings_and_pauses(in_path)
     slot_hexes = settings.get("filament_colour") or []
@@ -510,76 +635,65 @@ def render_webgl_guide(
     quant_scale = min(20.0, 28000.0 / max(span, 1.0))
 
     all_parts_count = sum(len(obj.get("parts") or []) for obj in (scene.get("objects") or []))
-    per_part_budget = max(400, max_total_faces // max(1, all_parts_count))
+    per_part_budget = max(400, max_total_faces // max(1, all_parts_count)) if max_total_faces else None
+
+    explicit_offsets: Dict[str, List[float]] = dict(manifest.get("assembly_offsets") or {})
+    has_explicit_assembly = bool(explicit_offsets)
 
     packed_objects: List[Dict[str, Any]] = []
     for oi, obj in enumerate(scene.get("objects") or []):
+        obj_name = str(obj.get("name") or f"Part {oi + 1}")
         parts_out: List[Dict[str, Any]] = []
-        for pi, p in enumerate(obj.get("parts") or []):
+        for p in obj.get("parts") or []:
             verts = p.get("verts") or []
             faces = p.get("faces") or []
             if not verts or not faces:
                 continue
-            stride = max(1, math.ceil(len(faces) / per_part_budget))
-            sampled_faces = faces[::stride]
-            # Compact vertex buffer to only referenced vertices and uint16-safe chunks
-            v_map: Dict[int, int] = {}
-            compact_v: List[Tuple[float, float, float]] = []
-            compact_f: List[Tuple[int, int, int]] = []
-            for f0, f1, f2 in sampled_faces:
-                if len(compact_v) >= 65000:
-                    break
-                tri: List[int] = []
-                for vi in (f0, f1, f2):
-                    ni = v_map.get(vi)
-                    if ni is None:
-                        ni = len(compact_v)
-                        v_map[vi] = ni
-                        vx, vy, vz = verts[vi]
-                        compact_v.append((vx - cx, vy - cy, vz - zmin))
-                    tri.append(ni)
-                compact_f.append((tri[0], tri[1], tri[2]))
+            tri_slots = list(p.get("tri_slots") or [])
+            if len(tri_slots) != len(faces):
+                fallback_slot = int(tri_slots[0]) if tri_slots else 1
+                tri_slots = [fallback_slot] * len(faces)
+            if per_part_budget is not None and len(faces) > per_part_budget:
+                verts, faces, tri_slots = _cluster_reduce_mesh(verts, faces, tri_slots, per_part_budget)
 
-            v_bytes = bytearray()
-            for vx, vy, vz in compact_v:
-                qx = max(-32767, min(32767, int(round(vx * quant_scale))))
-                qy = max(-32767, min(32767, int(round(vy * quant_scale))))
-                qz = max(-32767, min(32767, int(round(vz * quant_scale))))
-                v_bytes.extend(struct.pack("<hhh", qx, qy, qz))
-            f_bytes = bytearray()
-            for a, b, c in compact_f:
-                f_bytes.extend(struct.pack("<HHH", a, b, c))
+            # Group triangles by exact AMS filament slot (1-based) so single- and multi-color painted parts match real colors
+            by_slot: Dict[int, List[Tuple[int, int, int]]] = {}
+            for fi, face in enumerate(faces):
+                slot = int(tri_slots[fi]) if fi < len(tri_slots) and int(tri_slots[fi]) >= 1 else 1
+                by_slot.setdefault(slot, []).append(face)
 
-            ext = p.get("extruder")
-            if isinstance(ext, int) and ext >= 1:
-                col = palette[(ext - 1) % len(palette)]
-            else:
-                col = palette[(oi + pi) % len(palette)]
-
-            parts_out.append({
-                "v": base64.b64encode(bytes(v_bytes)).decode("ascii"),
-                "f": base64.b64encode(bytes(f_bytes)).decode("ascii"),
-                "c": list(col),
-            })
+            for slot, slot_faces in sorted(by_slot.items()):
+                col = palette[(slot - 1) % len(palette)]
+                parts_out.extend(_pack_slot_chunks(verts, slot_faces, cx, cy, zmin, quant_scale, col))
 
         if parts_out:
-            # First object anchors on the build plate; subsequent objects explode upward along +Z
-            explode_z = 0.0 if oi == 0 else min(90.0, 22.0 + oi * 18.0)
+            raw_off = explicit_offsets.get(obj_name)
+            if raw_off and len(raw_off) == 3:
+                move_vec = [float(raw_off[0]), float(raw_off[1]), float(raw_off[2])]
+            else:
+                move_vec = [0.0, 0.0, 0.0 if oi == 0 else min(90.0, 22.0 + oi * 18.0)]
             packed_objects.append({
-                "name": str(obj.get("name") or f"Part {oi + 1}"),
-                "explodeZ": explode_z,
+                "name": obj_name,
+                "moveVec": move_vec,
                 "parts": parts_out,
             })
 
-    guide_title = title or f"{in_path.stem} - 3D Assembly & Disconnect Guide"
+    guide_title = title or f"{in_path.stem} - 3D Plate & Steps Guide"
     steps = info["steps"] or [{
         "title": "Inspect printed geometry",
         "do": "Let the build plate cool below 30 C before flexing the PEI sheet to release the part cleanly.",
         "avoid": "Do not pry flat PLA parts off a hot 55 C build plate.",
     }]
+    slider_label = "ASSEMBLE" if has_explicit_assembly else "SEPARATE"
+    subtitle = (
+        "Interactive 60fps WebGL2 assembly guide from 3MF geometry - drag to orbit 360 deg"
+        if has_explicit_assembly
+        else "Interactive 60fps WebGL2 plate viewer from 3MF geometry (bed layout) - drag to orbit 360 deg"
+    )
     payload_json = _safe_json_for_script({
         "quantScale": quant_scale,
         "span": span,
+        "hasExplicitAssembly": has_explicit_assembly,
         "objects": packed_objects,
         "steps": steps,
     })
@@ -605,9 +719,17 @@ def render_webgl_guide(
     border-radius: var(--radius, 12px);
     padding: 16px;
   }}
-  .head {{ display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 10px; }}
+  .head {{ display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }}
   .title {{ margin: 0; font-size: 14px; font-weight: 700; }}
   .sub {{ margin: 2px 0 0 0; font-size: 12px; color: var(--muted-foreground, #64748b); }}
+  .badge {{ font-family: var(--font-mono, ui-monospace, monospace); font-size: 11px; padding: 3px 9px; border-radius: 999px; background: var(--secondary, rgba(148,163,184,0.16)); }}
+  .step-row {{ display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }}
+  .step-btn {{
+    border: 1px solid var(--border, rgba(148,163,184,0.28)); background: transparent;
+    color: var(--muted-foreground, #64748b); font-family: inherit; font-size: 12px; font-weight: 500;
+    padding: 5px 10px; border-radius: 999px; cursor: pointer;
+  }}
+  .step-btn.active {{ background: var(--accent, #2563eb); color: var(--accent-foreground, #ffffff); border-color: transparent; }}
   .stage {{
     position: relative; width: 100%; height: 350px; border-radius: 10px; overflow: hidden;
     background: radial-gradient(circle at 50% 30%, #172033 0%, #0b1120 78%, #070b14 100%);
@@ -633,6 +755,8 @@ def render_webgl_guide(
   .tag {{ font-family: var(--font-mono, ui-monospace, monospace); font-size: 10px; font-weight: 700; display: block; margin-bottom: 3px; }}
   .tag.do {{ color: var(--success, #16a34a); }}
   .tag.dont {{ color: var(--destructive, #dc2626); }}
+  .nav-row {{ display: flex; justify-content: space-between; align-items: center; margin-top: 10px; }}
+  .nav-btn {{ border: 1px solid var(--border, rgba(148,163,184,0.3)); background: var(--secondary, rgba(148,163,184,0.14)); color: var(--foreground, #0f172a); font-size: 12px; padding: 5px 12px; border-radius: 6px; cursor: pointer; }}
   @media (max-width: 560px) {{ .callouts {{ grid-template-columns: 1fr; }} }}
 </style>
 </head>
@@ -642,9 +766,11 @@ def render_webgl_guide(
     <div class="head">
       <div>
         <p class="title">{html_lib.escape(guide_title)}</p>
-        <p class="sub">Interactive 60fps WebGL2 view from actual 3MF geometry - drag to orbit 360 deg</p>
+        <p class="sub">{html_lib.escape(subtitle)}</p>
       </div>
+      <span class="badge" id="stepCounter">Step 1 / {len(steps)}</span>
     </div>
+    <div class="step-row" id="stepTabs"></div>
     <div class="stage">
       <canvas id="gl"></canvas>
       <div class="hud-tr">
@@ -652,7 +778,7 @@ def render_webgl_guide(
         <button class="hud-btn" id="resetBtn">Reset</button>
       </div>
       <div class="hud-bl">
-        <span>ASSEMBLE</span>
+        <span>{slider_label}</span>
         <input type="range" id="scrub" min="0" max="100" value="0" />
         <span>Drag to orbit</span>
       </div>
@@ -661,12 +787,40 @@ def render_webgl_guide(
       <div class="do-box"><span class="tag do">DO THIS</span><span id="doTxt"></span></div>
       <div class="dont-box"><span class="tag dont">AVOID</span><span id="dontTxt"></span></div>
     </div>
+    <div class="nav-row" id="stepNav">
+      <button class="nav-btn" id="prevStep">Prev</button>
+      <span class="sub" id="stepTitle"></span>
+      <button class="nav-btn" id="nextStep">Next</button>
+    </div>
   </div>
 </div>
 <script>
 const DATA = {payload_json};
-document.getElementById("doTxt").textContent = DATA.steps[0].do || "";
-document.getElementById("dontTxt").textContent = DATA.steps[0].avoid || "";
+let curStep = 0;
+const stepTabs = document.getElementById("stepTabs");
+function showStep(idx) {{
+  curStep = ((idx % DATA.steps.length) + DATA.steps.length) % DATA.steps.length;
+  const s = DATA.steps[curStep];
+  document.getElementById("stepCounter").textContent = "Step " + (curStep + 1) + " / " + DATA.steps.length;
+  document.getElementById("stepTitle").textContent = s.title || "";
+  document.getElementById("doTxt").textContent = s.do || "";
+  document.getElementById("dontTxt").textContent = s.avoid || "";
+  stepTabs.querySelectorAll(".step-btn").forEach((b, k) => b.classList.toggle("active", k === curStep));
+}}
+DATA.steps.forEach((s, i) => {{
+  const b = document.createElement("button");
+  b.className = "step-btn" + (i === 0 ? " active" : "");
+  b.textContent = (i + 1) + ". " + (s.title || "Step " + (i + 1));
+  b.onclick = () => showStep(i);
+  stepTabs.appendChild(b);
+}});
+document.getElementById("prevStep").onclick = () => showStep(curStep - 1);
+document.getElementById("nextStep").onclick = () => showStep(curStep + 1);
+if (DATA.steps.length <= 1) {{
+  stepTabs.style.display = "none";
+  document.getElementById("stepNav").style.display = "none";
+}}
+showStep(0);
 
 const canvas = document.getElementById("gl");
 const gl = canvas.getContext("webgl2", {{ antialias: true, alpha: true }});
@@ -715,7 +869,7 @@ if (gl) {{
   }};
 
   const objects = DATA.objects.map(o => ({{
-    explodeZ: o.explodeZ,
+    moveVec: o.moveVec || [0, 0, 0],
     parts: o.parts.map(p => {{
       const vq = dec(p.v, Int16Array), fq = dec(p.f, Uint16Array);
       const nf = fq.length / 3;
@@ -779,8 +933,9 @@ if (gl) {{
     const sm = t => {{ t = Math.max(0, Math.min(1, t)); return t*t*(3 - 2*t); }};
     const u = simT < 0.15 ? 0 : (simT < 0.72 ? sm((simT - 0.15) / 0.57) : (simT < 0.88 ? 1 : sm(1 - (simT - 0.88) / 0.12)));
     for (const o of objects) {{
-      const dz = (1 - u) * o.explodeZ;
-      gl.uniformMatrix4fv(uModel, false, new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,dz,1]));
+      const k = DATA.hasExplicitAssembly ? u : (1 - u);
+      const dx = k * o.moveVec[0], dy = k * o.moveVec[1], dz = k * o.moveVec[2];
+      gl.uniformMatrix4fv(uModel, false, new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, dx,dy,dz,1]));
       for (const p of o.parts) {{
         gl.uniform3fv(uCol, p.col); gl.bindVertexArray(p.vao); gl.drawArrays(gl.TRIANGLES, 0, p.count);
       }}
@@ -800,6 +955,8 @@ if (gl) {{
         "verdict": "OK",
         "out_html": str(out_path),
         "object_count": len(packed_objects),
+        "step_count": len(steps),
+        "has_explicit_assembly": has_explicit_assembly,
         "bytes": out_path.stat().st_size,
     }
 
@@ -964,9 +1121,9 @@ with tempfile.TemporaryDirectory() as td:
             dr = ImageDraw.Draw(ov, "RGBA")
             if u < 0.85:
                 sh = w * 0.03 * u
-                draw_arrow(dr, w*0.28 - sh, h*0.52, w*0.16 - sh, h*0.54, (52, 211, 153), (16, 185, 129), width=max(4, w//180))
-                draw_arrow(dr, w*0.72 + sh, h*0.52, w*0.84 + sh, h*0.54, (52, 211, 153), (16, 185, 129), width=max(4, w//180))
-            draw_arrow(dr, w*0.58, h*0.19, w*0.70, h*0.14, (239, 68, 68), (220, 38, 38), width=max(4, w//190), forbidden=True)
+                draw_arrow(dr, w*0.28 - sh, h*0.52, w*0.16 - sh, h*0.54, (52, 211, 153), (16, 185, 129), w_px=max(4, w//180))
+                draw_arrow(dr, w*0.72 + sh, h*0.52, w*0.84 + sh, h*0.54, (52, 211, 153), (16, 185, 129), w_px=max(4, w//180))
+            draw_arrow(dr, w*0.58, h*0.19, w*0.70, h*0.14, (239, 68, 68), (220, 38, 38), w_px=max(4, w//190), forbidden=True)
             can.alpha_composite(ov)
             fr = can.convert("RGB").resize((width, out_h), Image.Resampling.LANCZOS)
             draw_hud(fr, lbl_txt, acc, t)
@@ -1034,7 +1191,7 @@ with tempfile.TemporaryDirectory() as td:
                 if sprites and us[active_idx] < 0.92:
                     sp = sprites[active_idx]
                     ay = sp["cy"] + sp["dy"] * us[active_idx] * 0.5
-                    draw_arrow(dr, sp["cx"] + w*0.10, ay - h*0.06, sp["cx"] + w*0.10, ay + h*0.07, (52, 211, 153), (16, 185, 129), width=max(4, w//180))
+                    draw_arrow(dr, sp["cx"] + w*0.10, ay - h*0.06, sp["cx"] + w*0.10, ay + h*0.07, (52, 211, 153), (16, 185, 129), w_px=max(4, w//180))
             else:
                 ur = 1.0 - ease_io((t - 0.86) / 0.14)
                 us = [ur] * len(sprites)
@@ -1142,6 +1299,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_gl.add_argument("--out-html", required=True, help="Destination .html path.")
     p_gl.add_argument("--title", default=None, help="Optional guide title.")
     p_gl.add_argument("--manifest", default=None, help="Optional plate_manifest.json path.")
+    p_gl.add_argument("--max-faces", type=int, default=None, help="Optional surface-preserving vertex-clustering face budget.")
 
     p_anim = sub.add_parser("animate-studio", help="Animate a dark-backdrop studio render into a 24fps looping HD GIF.")
     p_anim.add_argument("--image", required=True, help="Path to studio render .jpg or .png.")
@@ -1173,6 +1331,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 Path(args.out_html),
                 title=args.title,
                 manifest_path=Path(args.manifest) if args.manifest else None,
+                max_total_faces=args.max_faces,
             )
             print(json.dumps(res, indent=2))
             return 0
