@@ -1,0 +1,60 @@
+# Slicing, `.3mf` XML Packaging, and AMS Economics
+
+These rules encode Bambu Studio P2S `.3mf` internals, CLI slicing quirks, and multi-object bed-packing math.
+
+## 1. Official P2S preset IDs and baseline template
+
+- Always set BOTH `print_settings_id` and `inherits` inside `Metadata/project_settings.config` to an installed Bambu Studio P2S preset:
+  - `0.08mm High Quality @BBL P2S` (HueForge 4-slab plaques and ultra-fine vertical gradients)
+  - `0.12mm High Quality @BBL P2S`
+  - `0.16mm High Quality @BBL P2S` (smooth sculpted figurines and curved relief)
+  - `0.20mm Standard @BBL P2S` (general parts)
+  - `0.24mm Standard @BBL P2S` (fast overnight multi-object plates and blocky voxel/relief builds)
+  - `0.28mm Extra Draft @BBL P2S`
+- Never invent custom preset names that do not exist in Bambu Studio's system directory; Bambu Studio silently falls back to `0.20mm Standard` and drops your settings.
+- `bambu_3mf_pack.py` bundles a sanitized P2S `project_settings.config` template at `data/bambu_p2s_project_settings_template.json` (deployed to `~/.osc/data/bambu_p2s_project_settings_template.json` on install, overridable via `--template-3mf` or `--template-json`).
+- For 0.08 mm 100%-dense HueForge/color-blended flat slabs, set `sparse_infill_density: "100%"` and `sparse_infill_pattern: "alignedrectilinear"` (never `rectilinear`, which Bambu Studio flags/warns on at 100% density).
+
+## 2. Parent `<object>` extruder metadata invariant
+
+- In `Metadata/model_settings.config`, EVERY `<object id="...">` MUST declare `<metadata key="extruder" value="N"/>` on the parent `<object>` element in addition to each child `<part>`.
+- Omitting parent `<object>` extruder metadata causes single-part objects (or objects without per-triangle `paint_color`) to silently revert to Extruder 1 (slot A1) when sliced.
+
+## 3. Single-pass `paint_color` remapping
+
+- Bambu Studio encodes per-triangle filament painting as XML attributes on `<triangle>` elements:
+  - Slot 1 (A1) -> `paint_color="4"`
+  - Slot 2 (A2) -> `paint_color="8"`
+  - Slot 3 (A3) -> `paint_color="0C"`
+  - Slot 4 (A4) -> `paint_color="1C"`
+- Never run sequential `.replace()` calls when swapping slots (for example replacing `4 -> 0C` and then `0C -> 8` corrupts both slots into `8`). Always use `bambu_3mf_pack.py remap-paint`, which applies a single-pass regex callback.
+
+## 4. Flush multiplier floor for dark-to-light details
+
+- Whenever a dark filament (blue, black, red, dark purple) borders small light detail zones (white eyes, yellow trim, bright text), enforce `flush_multiplier >= 0.75` (`0.80-0.85` standard, `>= 0.90` whenever pure white sits adjacent to red, dark blue, or yellow).
+- Dropping `flush_multiplier` to `0.55` saves a small amount of purge waste on giant solid blocks (`--allow-low-flush-blocks`), but smears muddy blue/gray or pink streaks across white and yellow details.
+- **Arachne negative-spacing guard:** At `layer_height >= 0.20 mm`, prefer `wall_generator: "classic"`. Combining `wall_generator: "arachne"` with `0.20 mm+` layers and `min_bead_width: 85%` on curved inlaid text can crash Bambu Studio CLI (exit code 156: `Flow::spacing() produced negative spacing`).
+
+## 5. Bambu Studio CLI `--export-3mf` relative filename rule
+
+- When invoking `/Applications/BambuStudio.app/Contents/MacOS/BambuStudio --slice 0 --outputdir <dir> --export-3mf <file>`, `--export-3mf` MUST be a bare relative filename (for example `plate.gcode.3mf`), NEVER an absolute path.
+- Passing an absolute path to `--export-3mf` triggers a Bambu Studio CLI double-path join bug (`<outputdir>/<abs-path>`) that fails export. `bambu_slice_gate.py` strips/normalizes this automatically and asserts no path separator is passed.
+- Always check BOTH `result.json` `return_code == 0` AND `warning_message == ""`. Note that Bambu Studio 2.9 writes `"error_string": "Success."` on clean slices; `bambu_slice_gate.py` accepts benign success strings when `return_code == 0` and falls back to `Metadata/slice_info.config` inside the exported `.gcode.3mf` for exact `prediction_seconds` and `weight_g`.
+
+## 6. Build-plate layout, Prime Tower, and multi-set swap-sharing economics
+
+- P2S build volume is `256 x 256 x 256 mm` (keep parts inside `[5..251]` XY margin and maintain >= 6 mm clearance between objects).
+- What the Prime Tower is and why to keep it: after each AMS filament swap, the printer purges the bulk of the old color out the rear poop chute, then prints a small pass on the Prime Tower to re-stabilize nozzle pressure and wipe stringing before touching the visible model wall. Keep Prime Tower enabled for multi-color cosmetic prints and reserve a clear corner (default back-right `[162..203, 203..252]` with brim and rib).
+- Layer-sharing economics for multi-object and multi-set builds (for example making 2+ plaques for siblings):
+  - Combining multiple multi-color models of similar height onto one build plate shares filament swaps at every layer across all objects on the plate.
+  - When making 2 full sets whose frames cannot both fit on one plate, pack **all** multi-color small parts (both caps + all 4 lane ropes) onto Frame #1's plate (shares all ~60 swaps for only ~30 extra minutes), print Frame #2 solo (only 2 colors / ~11 swaps, ~3.5h), and pack **2x HueForge tiles side-by-side** on Plate 2 (shares the exact same ~14 swaps).
+
+## 7. AMS filament runway and missed-RFID detection
+
+- `bambu_preflight.py status` decodes `tray_exist_bits`, `tray_is_bbl_bits`, and `tray_read_done_bits` alongside each tray's `state` and `tray_type`:
+  - `present: true` + `needs_manual_assignment: true` means a spool **is physically seated** in that slot, but RFID was missed or it is a non-Bambu spool (never misreport it as empty!).
+  - Assign the filament type (`Bambu PLA Basic`) and color in Bambu Studio's Device tab before opening the Send dialog; otherwise Bambu Studio silently hides that slot and maps its color onto another loaded slot (e.g. Blue -> White).
+- `bambu_preflight.py runway` compares per-slot `total_used_g` from `result.json` (or `Metadata/slice_info.config` inside a sliced `.gcode.3mf`) against live `remain_grams` (`tray_weight_g * remain_pct / 100`) with a 15% safety buffer, and automatically retries once on transient LAN SSDP misses.
+- Unsliced `.3mf` files do not contain gram totals; `runway` fails closed on them rather than guessing.
+- Active spool state in the extruder reports `state == 27` (idle loaded slots report `state == 11`); both are valid ready states.
+- Non-RFID or manually assigned spools report `remain_pct == -1`; `runway` flags `UNKNOWN_RUNWAY` so you verify the physical spool before printing.

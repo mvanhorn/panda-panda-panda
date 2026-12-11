@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+.venv3d/
+dist/
+build/
+out/
+*.3mf
+*.gcode
+*.npz
+.DS_Store

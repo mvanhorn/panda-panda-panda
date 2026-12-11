@@ -1,0 +1,43 @@
+# Panda Panda Panda Host Adapter
+
+## Script resolution and run directory setup
+
+Resolve `SCRIPTS_ROOT` from `$PPP_SCRIPTS_DIR`, `~/.panda-panda-panda/scripts`, or the local repository's `scripts/` directory, and create a timestamped `$PPP_RUN_DIR` for intermediate meshes, previews, receipts, and slice artifacts:
+
+```bash
+set -euo pipefail
+PPP_ROOT="${PPP_HOME:-$HOME/.panda-panda-panda}"
+SCRIPTS_ROOT="${PPP_SCRIPTS_DIR:-$PPP_ROOT/scripts}"
+if [ ! -f "$SCRIPTS_ROOT/bambu_preflight.py" ] && [ -f "./scripts/bambu_preflight.py" ]; then
+  SCRIPTS_ROOT="$(pwd)/scripts"
+fi
+
+for req in bambu_preflight.py bambu_3mf_pack.py bambu_cad_preview.py bambu_slice_gate.py; do
+  if [ ! -f "$SCRIPTS_ROOT/$req" ]; then
+    echo "Missing $req under $SCRIPTS_ROOT. Run ./install.sh first." >&2
+    exit 1
+  fi
+done
+
+PPP_RUN_ID="run-$(date -u +%Y%m%dT%H%M%SZ)-$$"
+PPP_RUN_DIR="${PPP_RUNS_ROOT:-$PPP_ROOT/runs}/$PPP_RUN_ID"
+mkdir -p "$PPP_RUN_DIR"
+printf 'SCRIPTS_ROOT=%s\nPPP_RUN_DIR=%s\n' "$SCRIPTS_ROOT" "$PPP_RUN_DIR"
+```
+
+## Single-instance stealth Bambu Studio protocol (macOS)
+
+Bambu Studio does not steal the user's screen or multiply Dock icons when operated with these rules:
+
+1. Never spawn duplicate instances with `open -n`. Always open a `.3mf` into the existing background instance using `open -g -a BambuStudio "<path-to-file.3mf>"`.
+2. Before automating Bambu Studio, check running instances with `pgrep -fl BambuStudio`. If more than one instance is open and idle, confirm with the user before quitting extras (never kill an active printing/uploading instance without permission).
+3. Drive Bambu Studio strictly through `cua-driver` in background mode (`delivery_mode: "background"`) — never use foreground screen-stealing computer-use or focus-grabbing click tools.
+4. Bambu Studio's custom toolbar/dialog controls often omit standard macOS AX tree buttons. Never hardcode monitor-specific pixel coordinates:
+   - Capture the window screenshot with `cua-driver` (`get_window_state` with `include_screenshot: true`).
+   - Inspect the PNG visually and measure button centers dynamically in that screenshot's exact coordinate frame before clicking `Slice plate`, `Print plate`, and `Send`.
+   - Confirm the target printer name and exact 1-to-1 AMS slot mapping in the Send dialog screenshot before clicking `Send`.
+5. **Background Device-tab AMS assignment for missed-RFID / non-Bambu spools:**
+   - If `bambu_preflight.py status` reports `present: true` with `needs_manual_assignment: true` (or the Send dialog hides A3/A4 and maps a color onto another slot), widen the Bambu Studio window via `set_window_frame` (e.g. `1580 x 900`) so all 4 AMS slots (`A1-A4`) render cleanly without horizontal scrolling.
+   - Open the `Device` tab, click the `?` / pencil Edit icon on the unassigned slot, select `System presets -> Bambu Lab -> Bambu PLA Basic` (or matching material), pick the matching color swatch, and click `Confirm`.
+   - Re-open `Print plate` and verify exact 1-to-1 slot mapping in the Send dialog screenshot before clicking `Send`.
+6. Never click `Send` without first verifying a clear build plate on the live camera snapshot (or explicit user confirmation if the camera is unavailable).

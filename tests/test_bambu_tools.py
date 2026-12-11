@@ -1,0 +1,878 @@
+"""Unit tests for scripts/bambu_preflight.py, bambu_3mf_pack.py, bambu_cad_preview.py, and bambu_slice_gate.py."""
+
+from __future__ import annotations
+
+import json
+import os
+import stat
+import struct
+import sys
+import zipfile
+from pathlib import Path
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+SCRIPTS_DIR = REPO_ROOT / "scripts"
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+import bambu_3mf_pack  # noqa: E402
+import bambu_cad_preview  # noqa: E402
+import bambu_preflight  # noqa: E402
+import bambu_slice_gate  # noqa: E402
+
+
+def _make_box_stl(path: Path, dx: float, dy: float, dz: float, z0: float = 0.0, drop_last_face: bool = False) -> Path:
+    """Write a watertight ASCII STL box centered at XY=0 with Z in [z0, z0+dz]."""
+    hx, hy = dx / 2.0, dy / 2.0
+    z1 = z0 + dz
+    v = [
+        (-hx, -hy, z0), (hx, -hy, z0), (hx, hy, z0), (-hx, hy, z0),
+        (-hx, -hy, z1), (hx, -hy, z1), (hx, hy, z1), (-hx, hy, z1),
+    ]
+    tris = [
+        (0, 2, 1), (0, 3, 2),  # bottom
+        (4, 5, 6), (4, 6, 7),  # top
+        (0, 1, 5), (0, 5, 4),  # front
+        (2, 3, 7), (2, 7, 6),  # back
+        (0, 4, 7), (0, 7, 3),  # left
+        (1, 2, 6), (1, 6, 5),  # right
+    ]
+    if drop_last_face:
+        tris = tris[:-1]
+    lines = ["solid box"]
+    for a, b, c in tris:
+        lines.append("  facet normal 0 0 1")
+        lines.append("    outer loop")
+        for idx in (a, b, c):
+            x, y, z = v[idx]
+            lines.append(f"      vertex {x:.4f} {y:.4f} {z:.4f}")
+        lines.append("    endloop")
+        lines.append("  endfacet")
+    lines.append("endsolid box")
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return path
+
+
+def _sample_raw_status(remain_slot4: int = 80, remain_slot3: int = 50) -> dict:
+    return {
+        "state": "IDLE",
+        "print_error": 0,
+        "printer": {"name": "TestPrinter", "model": "P2S", "host": "127.0.0.1"},
+        "job": {"name": "", "percent": 0, "current_layer": 0, "total_layers": 0, "remaining_minutes": 0},
+        "temperatures": {"bed_temper": 25.0, "bed_target_temper": 0.0, "nozzle_temper": 28.0, "nozzle_target_temper": 0.0},
+        "ams": {
+            "ams": {
+                "ams": [
+                    {
+                        "id": "0",
+                        "tray": [
+                            {"id": "0", "tray_color": "FFFFFFFF", "tray_type": "PLA", "tray_sub_brands": "PLA Basic", "state": 11, "remain": 75, "tray_weight": "1000"},
+                            {"id": "1", "tray_color": "C12E1FFF", "tray_type": "PLA", "tray_sub_brands": "PLA Basic", "state": 11, "remain": 60, "tray_weight": "1000"},
+                            {"id": "2", "tray_color": "0A2989FF", "tray_type": "PLA", "tray_sub_brands": "PLA Basic", "state": 27, "remain": remain_slot3, "tray_weight": "1000"},
+                            {"id": "3", "tray_color": "F4EE2AFF", "tray_type": "PLA", "tray_sub_brands": "PLA Basic", "state": 11, "remain": remain_slot4, "tray_weight": "1000"},
+                        ],
+                    }
+                ]
+            }
+        },
+    }
+
+
+def _make_executable(path: Path, body: str) -> Path:
+    path.write_text(body, encoding="utf-8")
+    path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    return path
+
+
+# --- bambu_preflight.py tests ---
+
+
+def test_preflight_status_normalizes_ams_slots_and_remain_grams(tmp_path: Path) -> None:
+    raw = _sample_raw_status(remain_slot4=-1, remain_slot3=42)
+    status_file = tmp_path / "status.json"
+    status_file.write_text(json.dumps(raw), encoding="utf-8")
+
+    norm = bambu_preflight.fetch_status(status_file=str(status_file))
+    assert norm["state"] == "IDLE"
+    assert len(norm["ams_slots"]) == 4
+    assert norm["ams_slots"][0]["hex"] == "#FFFFFF"
+    assert norm["ams_slots"][0]["remain_grams"] == 750.0
+    assert norm["ams_slots"][2]["state"] == 27
+    assert norm["ams_slots"][2]["remain_grams"] == 420.0
+    assert norm["ams_slots"][3]["remain_unknown"] is True
+    assert norm["ams_slots"][3]["remain_grams"] is None
+
+
+def test_preflight_status_retries_with_bambu_host_on_ssdp_miss(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    fake_cli = _make_executable(
+        tmp_path / "bambu",
+        "#!/usr/bin/env python3\n"
+        "import json, os, sys\n"
+        "if not os.environ.get('BAMBU_HOST'):\n"
+        "    sys.stderr.write('SSDP discovery failed\\n')\n"
+        "    sys.exit(1)\n"
+        f"print(json.dumps({json.dumps(_sample_raw_status())}))\n",
+    )
+    monkeypatch.setenv("BAMBU_HOST", "127.0.0.1")
+    norm = bambu_preflight.fetch_status(cli_override=str(fake_cli))
+    assert norm["state"] == "IDLE"
+    assert len(norm["ams_slots"]) == 4
+
+
+def test_preflight_status_missing_cli_fails_loudly(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.delenv("BAMBU_CLI_PATH", raising=False)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setattr(bambu_preflight, "DEFAULT_BAMBU_CLI_CANDIDATES", ())
+    with pytest.raises(FileNotFoundError, match="bambu CLI not found"):
+        bambu_preflight.fetch_status()
+
+
+def test_preflight_doctor_reports_core_ok_and_optional_missing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    fake_cli = _make_executable(tmp_path / "bambu", "#!/bin/sh\nexit 0\n")
+    fake_studio = _make_executable(tmp_path / "BambuStudio", "#!/bin/sh\nexit 0\n")
+    _make_executable(tmp_path / "cua-driver", "#!/bin/sh\nexit 0\n")
+    monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ.get('PATH', '')}")
+    monkeypatch.setattr(bambu_preflight.importlib.util, "find_spec", lambda name: None if name == "manifold3d" else object())
+
+    report = bambu_preflight.run_doctor(cli_override=str(fake_cli), studio_override=str(fake_studio))
+    assert report["verdict"] == "OK"
+    assert report["optional_3d_libs"]["manifold3d"] == "optional_missing"
+
+
+def test_preflight_runway_active_slot_unknown_runway_deficit_and_unsliced_fail_closed(tmp_path: Path) -> None:
+    result_json = tmp_path / "result.json"
+    result_json.write_text(
+        json.dumps(
+            {
+                "return_code": 0,
+                "warning_message": "",
+                "sliced_plates": [
+                    {
+                        "filaments": [
+                            {"id": 3, "total_used_g": 100.0},
+                            {"id": 4, "total_used_g": 20.0},
+                        ]
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Active slot 3 (state=27) has 500g, slot 4 has remain=-1 -> UNKNOWN_RUNWAY (non-blocking warning)
+    status_unknown = bambu_preflight.normalize_printer_status(_sample_raw_status(remain_slot4=-1, remain_slot3=50))
+    req = bambu_preflight.extract_required_grams(result_json)
+    res_unknown = bambu_preflight.evaluate_runway(req, status_unknown)
+    assert res_unknown["verdict"] == "UNKNOWN_RUNWAY"
+    assert any("remain=-1" in w for w in res_unknown["warnings"])
+
+    # Slot 3 short (50g available vs 115g needed with 15% buffer) -> BLOCKED
+    status_short = bambu_preflight.normalize_printer_status(_sample_raw_status(remain_slot4=80, remain_slot3=5))
+    res_short = bambu_preflight.evaluate_runway(req, status_short)
+    assert res_short["verdict"] == "BLOCKED"
+    assert any("Slot A3 short" in b for b in res_short["blockers"])
+
+    # Unsliced .3mf without Metadata/slice_info.config -> fails closed
+    unsliced = tmp_path / "unsliced.3mf"
+    with zipfile.ZipFile(unsliced, "w") as zf:
+        zf.writestr("3D/3dmodel.model", "<model/>")
+    with pytest.raises(ValueError, match="unsliced .3mf"):
+        bambu_preflight.extract_required_grams(unsliced)
+
+    # Sliced .gcode.3mf with Metadata/slice_info.config -> extracts grams cleanly
+    sliced = tmp_path / "sliced.gcode.3mf"
+    with zipfile.ZipFile(sliced, "w") as zf:
+        zf.writestr(
+            "Metadata/slice_info.config",
+            '<?xml version="1.0"?><config><plate><filament id="3" used_g="45.5"/></plate></config>',
+        )
+    assert bambu_preflight.extract_required_grams(sliced) == {3: 45.5}
+
+
+# --- bambu_3mf_pack.py tests ---
+
+
+def _write_npy_bytes(shape: tuple, descr: str, flat_values: list) -> bytes:
+    """Create a valid NPY v1.0 buffer using Python stdlib only."""
+    header_dict = f"{{'descr': {descr!r}, 'fortran_order': False, 'shape': {shape!r}, }}"
+    preamble_len = 10
+    pad_len = 16 - ((preamble_len + len(header_dict) + 1) % 16)
+    header = (header_dict + (" " * pad_len) + "\n").encode("latin1")
+    fmt_char = bambu_3mf_pack.NPY_DTYPE_MAP[descr.lstrip("<>=|")]
+    payload = struct.pack(f"<{len(flat_values)}{fmt_char}", *flat_values)
+    return b"\x93NUMPY\x01\x00" + struct.pack("<H", len(header)) + header + payload
+
+
+def _make_box_npz(path: Path, dx: float, dy: float, dz: float, tri_colors: list) -> Path:
+    """Write a watertight box .npz with 12 triangles and 0-based tri_colors using stdlib only."""
+    hx, hy = dx / 2.0, dy / 2.0
+    verts = [
+        -hx, -hy, 0.0, hx, -hy, 0.0, hx, hy, 0.0, -hx, hy, 0.0,
+        -hx, -hy, dz, hx, -hy, dz, hx, hy, dz, -hx, hy, dz,
+    ]
+    faces = [
+        0, 2, 1, 0, 3, 2,
+        4, 5, 6, 4, 6, 7,
+        0, 1, 5, 0, 5, 4,
+        2, 3, 7, 2, 7, 6,
+        0, 4, 7, 0, 7, 3,
+        1, 2, 6, 1, 6, 5,
+    ]
+    with zipfile.ZipFile(path, "w") as zf:
+        zf.writestr("vertices.npy", _write_npy_bytes((8, 3), "<f4", verts))
+        zf.writestr("faces.npy", _write_npy_bytes((12, 3), "<i4", faces))
+        zf.writestr("tri_colors.npy", _write_npy_bytes((len(tri_colors),), "<i4", tri_colors))
+    return path
+
+
+def test_remap_paint_single_pass_and_in_place_atomic(tmp_path: Path) -> None:
+    xml_in = '<triangle v1="0" v2="1" v3="2" paint_color="4"/><triangle v1="0" v2="1" v3="2" paint_color="8"/><triangle v1="0" v2="1" v3="2" paint_color="0C"/><triangle v1="0" v2="1" v3="2" paint_color="1C"/>'
+    mapping = bambu_3mf_pack.parse_slot_remap("4:0C,8:1C,0C:8,1C:4")
+    xml_out = bambu_3mf_pack.remap_paint_colors_xml(xml_in, mapping)
+    tokens = bambu_3mf_pack.PAINT_ATTR_RE.findall(xml_out)
+    assert tokens == ["0C", "1C", "8", "4"]
+
+    # In-place remapping (src == dst) must not truncate or lose non-model members
+    archive = tmp_path / "inplace.3mf"
+    with zipfile.ZipFile(archive, "w") as zf:
+        zf.writestr("3D/Objects/object_1.model", f"<model>{xml_in}</model>")
+        zf.writestr("Metadata/keep.txt", "preserved-data")
+    res = bambu_3mf_pack.remap_3mf_paint_colors(archive, archive, mapping)
+    assert res["files_modified"] == 1
+    with zipfile.ZipFile(archive, "r") as zf:
+        assert bambu_3mf_pack.PAINT_ATTR_RE.findall(zf.read("3D/Objects/object_1.model").decode("utf-8")) == [
+            "0C", "1C", "8", "4"
+        ]
+        assert zf.read("Metadata/keep.txt") == b"preserved-data"
+
+
+def test_npz_tri_colors_parity_between_preview_and_packer(tmp_path: Path) -> None:
+    tri_colors = [0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3]
+    npz_path = _make_box_npz(tmp_path / "colored_box.npz", 30.0, 30.0, 72.0, tri_colors)
+
+    # Preview inspects .npz directly with 0-based tri_colors -> slots 1, 2, 3, 4
+    preview = bambu_cad_preview.inspect_cad(
+        npz_path,
+        profile="detailed-character",
+        render_png=True,
+        out_png=tmp_path / "npz_turnaround.png",
+        receipt_path=tmp_path / "npz_rcpt.json",
+    )
+    assert preview["verdict"] == "PASS", preview
+    assert preview["plate_summary"]["extruders_used"] == [1, 2, 3, 4]
+    assert preview["png_generated"] is True
+    assert Path(preview["png_path"]).read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+
+    # Pack the same .npz and verify packed .3mf uses the exact same slots 1, 2, 3, 4
+    packed = tmp_path / "colored_box.3mf"
+    _pack_helper(
+        tmp_path,
+        {
+            "preset": "0.24mm Standard @BBL P2S",
+            "flush_multiplier": "0.80",
+            "objects": [
+                {
+                    "name": "ColoredBox",
+                    "extruder": 1,
+                    "transform": "1 0 0 0 1 0 0 0 1 100.0 100.0 0.0",
+                    "parts": [{"name": "ColoredBox", "source": str(npz_path), "extruder": 1}],
+                }
+            ],
+        },
+        packed,
+    )
+    packed_preview = bambu_cad_preview.inspect_cad(packed, render_png=False, receipt_path=tmp_path / "packed_rcpt.json")
+    assert packed_preview["plate_summary"]["extruders_used"] == [1, 2, 3, 4]
+    with zipfile.ZipFile(packed, "r") as zf:
+        codes = bambu_3mf_pack.PAINT_ATTR_RE.findall(zf.read("3D/Objects/object_1.model").decode("utf-8"))
+    assert codes[:4] == ["4", "8", "0C", "1C"]
+
+
+def test_nested_components_resolved_and_dangling_components_blocked(tmp_path: Path) -> None:
+    stl_box = _make_box_stl(tmp_path / "leaf.stl", 30.0, 30.0, 72.0)
+    base_3mf = tmp_path / "base.3mf"
+    _pack_helper(
+        tmp_path,
+        {
+            "preset": "0.24mm Standard @BBL P2S",
+            "objects": [
+                {
+                    "name": "Leaf",
+                    "extruder": 1,
+                    "transform": "1 0 0 0 1 0 0 0 1 100.0 100.0 0.0",
+                    "parts": [{"name": "Leaf", "source": str(stl_box), "extruder": 1}],
+                }
+            ],
+        },
+        base_3mf,
+    )
+
+    # Rewrite 3D/3dmodel.model so build item 100 -> assembly 200 -> sub-model leaf 1 (2 levels of nesting)
+    nested_3mf = tmp_path / "nested.3mf"
+    with zipfile.ZipFile(base_3mf, "r") as zin, zipfile.ZipFile(nested_3mf, "w") as zout:
+        for info in zin.infolist():
+            data = zin.read(info.filename)
+            if info.filename == "3D/3dmodel.model":
+                data = (
+                    '<?xml version="1.0" encoding="UTF-8"?>\n'
+                    '<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02" '
+                    'xmlns:p="http://schemas.microsoft.com/3dmanufacturing/production/2015/06">\n'
+                    ' <resources>\n'
+                    '  <object id="200" type="model"><components>\n'
+                    '   <component p:path="/3D/Objects/object_1.model" objectid="1" transform="1 0 0 0 1 0 0 0 1 10 0 0"/>\n'
+                    '  </components></object>\n'
+                    '  <object id="100" type="model"><components>\n'
+                    '   <component objectid="200" transform="1 0 0 0 1 0 0 0 1 0 5 0"/>\n'
+                    '  </components></object>\n'
+                    ' </resources>\n'
+                    ' <build><item objectid="100" transform="1 0 0 0 1 0 0 0 1 90 95 0"/></build>\n'
+                    '</model>\n'
+                ).encode("utf-8")
+            zout.writestr(info, data)
+
+    audit_nested = bambu_3mf_pack.audit_3mf(nested_3mf)
+    assert audit_nested["verdict"] == "PROCEED", audit_nested
+    assert audit_nested["objects"][0]["x_min"] == 85.0  # (90+10) - 15
+    assert audit_nested["objects"][0]["y_min"] == 85.0  # (95+5) - 15
+
+    cad_nested = bambu_cad_preview.inspect_cad(nested_3mf, profile="detailed-character", render_png=False, receipt_path=tmp_path / "n.json")
+    assert cad_nested["verdict"] == "PASS", cad_nested
+    assert cad_nested["objects"][0]["size_mm"] == [30.0, 30.0, 72.0]
+
+    # Dangling component reference must BLOCK both auditor and CAD previewer
+    dangling_3mf = tmp_path / "dangling.3mf"
+    with zipfile.ZipFile(nested_3mf, "r") as zin, zipfile.ZipFile(dangling_3mf, "w") as zout:
+        for info in zin.infolist():
+            data = zin.read(info.filename)
+            if info.filename == "3D/3dmodel.model":
+                text = data.decode("utf-8").replace(
+                    '<component objectid="200" transform="1 0 0 0 1 0 0 0 1 0 5 0"/>',
+                    '<component objectid="200" transform="1 0 0 0 1 0 0 0 1 0 5 0"/>\n'
+                    '   <component objectid="999" transform="1 0 0 0 1 0 0 0 1 0 0 0"/>',
+                )
+                data = text.encode("utf-8")
+            zout.writestr(info, data)
+    assert bambu_3mf_pack.audit_3mf(dangling_3mf)["verdict"] == "BLOCKED"
+    assert bambu_cad_preview.inspect_cad(dangling_3mf, render_png=False, receipt_path=tmp_path / "d.json")["verdict"] == "BLOCKED"
+
+
+def _pack_helper(tmp_path: Path, manifest: dict, out_path: Path) -> dict:
+    """Write manifest JSON and pack via bambu_3mf_pack.pack_from_manifest."""
+    mpath = tmp_path / f"{out_path.stem}_manifest.json"
+    mpath.write_text(json.dumps(manifest), encoding="utf-8")
+    return bambu_3mf_pack.pack_from_manifest(mpath, out_path)
+
+
+def test_pack_and_audit_roundtrip_and_failure_gates(tmp_path: Path) -> None:
+    stl_a = _make_box_stl(tmp_path / "part_a.stl", 40.0, 40.0, 72.0)
+    stl_b = _make_box_stl(tmp_path / "part_b.stl", 40.0, 40.0, 72.0)
+
+    manifest = {
+        "preset": "0.24mm Standard @BBL P2S",
+        "flush_multiplier": "0.80",
+        "objects": [
+            {
+                "name": "ObjA",
+                "extruder": 1,
+                "transform": "1 0 0 0 1 0 0 0 1 70.0 120.0 0.0",
+                "parts": [{"name": "ObjA", "source": str(stl_a), "extruder": 1}],
+            },
+            {
+                "name": "ObjB",
+                "extruder": 3,
+                "transform": "1 0 0 0 1 0 0 0 1 150.0 120.0 0.0",
+                "parts": [{"name": "ObjB", "source": str(stl_b), "extruder": 3}],
+            },
+        ],
+    }
+    out_3mf = tmp_path / "valid_plate.3mf"
+    _pack_helper(tmp_path, manifest, out_3mf)
+
+    audit_ok = bambu_3mf_pack.audit_3mf(out_3mf)
+    assert audit_ok["verdict"] == "PROCEED", audit_ok
+
+    # HueForge 100% rectilinear infill must be blocked
+    hf_3mf = tmp_path / "hueforge_bad.3mf"
+    _pack_helper(
+        tmp_path,
+        {
+            **manifest,
+            "preset": "0.08mm High Quality @BBL P2S",
+            "project_overrides": {
+                "sparse_infill_density": "100%",
+                "sparse_infill_pattern": "rectilinear",
+            },
+        },
+        hf_3mf,
+    )
+    audit_hf = bambu_3mf_pack.audit_3mf(hf_3mf)
+    assert audit_hf["verdict"] == "BLOCKED"
+    assert any("alignedrectilinear" in b for b in audit_hf["errors"])
+
+    # Low flush_multiplier (< 0.75) on multi-color plate must block unless allowed
+    low_flush_3mf = tmp_path / "low_flush.3mf"
+    _pack_helper(tmp_path, {**manifest, "flush_multiplier": "0.55"}, low_flush_3mf)
+    assert bambu_3mf_pack.audit_3mf(low_flush_3mf)["verdict"] == "BLOCKED"
+    assert bambu_3mf_pack.audit_3mf(low_flush_3mf, allow_low_flush_blocks=True)["verdict"] == "PROCEED"
+
+    # Overlapping objects must block
+    overlap_3mf = tmp_path / "overlap.3mf"
+    _pack_helper(
+        tmp_path,
+        {
+            **manifest,
+            "objects": [
+                {
+                    "name": "ObjA",
+                    "extruder": 1,
+                    "transform": "1 0 0 0 1 0 0 0 1 100.0 100.0 0.0",
+                    "parts": [{"name": "ObjA", "source": str(stl_a), "extruder": 1}],
+                },
+                {
+                    "name": "ObjB",
+                    "extruder": 3,
+                    "transform": "1 0 0 0 1 0 0 0 1 110.0 100.0 0.0",
+                    "parts": [{"name": "ObjB", "source": str(stl_b), "extruder": 3}],
+                },
+            ],
+        },
+        overlap_3mf,
+    )
+    audit_overlap = bambu_3mf_pack.audit_3mf(overlap_3mf)
+    assert audit_overlap["verdict"] == "BLOCKED"
+    assert any("collide" in b or "overlap" in b or "clearance" in b for b in audit_overlap["errors"])
+
+    # 4mm gap between two 40mm boxes (centers 44mm apart) must block under default 6mm clearance rule
+    tight_gap_3mf = tmp_path / "tight_gap.3mf"
+    _pack_helper(
+        tmp_path,
+        {
+            **manifest,
+            "objects": [
+                {
+                    "name": "ObjA",
+                    "extruder": 1,
+                    "transform": "1 0 0 0 1 0 0 0 1 70.0 100.0 0.0",
+                    "parts": [{"name": "ObjA", "source": str(stl_a), "extruder": 1}],
+                },
+                {
+                    "name": "ObjB",
+                    "extruder": 3,
+                    "transform": "1 0 0 0 1 0 0 0 1 114.0 100.0 0.0",
+                    "parts": [{"name": "ObjB", "source": str(stl_b), "extruder": 3}],
+                },
+            ],
+        },
+        tight_gap_3mf,
+    )
+    audit_tight = bambu_3mf_pack.audit_3mf(tight_gap_3mf)
+    assert audit_tight["verdict"] == "BLOCKED"
+    assert audit_tight["min_gap_mm"] == 6.0
+
+    # Object overlapping the configured Prime Tower (+ brim) zone must block
+    tower_hit_3mf = tmp_path / "tower_hit.3mf"
+    _pack_helper(
+        tmp_path,
+        {
+            **manifest,
+            "objects": [
+                {
+                    "name": "TowerCrash",
+                    "extruder": 1,
+                    "transform": "1 0 0 0 1 0 0 0 1 180.0 220.0 0.0",
+                    "parts": [{"name": "TowerCrash", "source": str(stl_a), "extruder": 1}],
+                }
+            ],
+        },
+        tower_hit_3mf,
+    )
+    audit_tower = bambu_3mf_pack.audit_3mf(tower_hit_3mf)
+    assert audit_tower["verdict"] == "BLOCKED"
+    assert any("Prime Tower" in e for e in audit_tower["errors"])
+
+    # Missing parent <object> extruder metadata must be caught even when child <part> has extruder
+    missing_parent = tmp_path / "missing_parent_ext.3mf"
+    with zipfile.ZipFile(out_3mf, "r") as zin, zipfile.ZipFile(missing_parent, "w") as zout:
+        for info in zin.infolist():
+            data = zin.read(info.filename)
+            if info.filename == "Metadata/model_settings.config":
+                text = data.decode("utf-8").replace('    <metadata key="extruder" value="3"/>\n', "", 1)
+                data = text.encode("utf-8")
+            zout.writestr(info, data)
+    audit_mp = bambu_3mf_pack.audit_3mf(missing_parent)
+    assert audit_mp["verdict"] == "BLOCKED"
+    assert any("extruder" in b.lower() for b in audit_mp["errors"])
+
+
+# --- bambu_cad_preview.py tests ---
+
+
+def test_cad_preview_passes_72mm_watertight_and_blocks_43mm_floating_or_open(tmp_path: Path) -> None:
+    stl_72 = _make_box_stl(tmp_path / "tall.stl", 35.0, 35.0, 72.0, z0=0.0)
+    packed_72 = tmp_path / "tall_plate.3mf"
+    _pack_helper(
+        tmp_path,
+        {
+            "preset": "0.16mm High Quality @BBL P2S",
+            "flush_multiplier": "0.80",
+            "objects": [
+                {
+                    "name": "Hero72",
+                    "extruder": 3,
+                    "transform": "1 0 0 0 1 0 0 0 1 128.0 128.0 0.0",
+                    "parts": [{"name": "Hero72", "source": str(stl_72), "extruder": 3}],
+                }
+            ],
+        },
+        packed_72,
+    )
+    rcpt_path = tmp_path / "cad-preview-receipt.json"
+    receipt = bambu_cad_preview.inspect_cad(
+        packed_72,
+        profile="detailed-character",
+        render_png=True,
+        receipt_path=rcpt_path,
+    )
+    assert receipt["verdict"] == "PASS", receipt
+    assert receipt["input_sha256"] == bambu_cad_preview.sha256_file(packed_72)
+    assert receipt["timestamp"].endswith("Z")
+    assert receipt["png_generated"] is True
+    assert Path(receipt["png_path"]).read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+    assert rcpt_path.is_file()
+
+    # 43mm detailed character -> BLOCKED
+    stl_43 = _make_box_stl(tmp_path / "mini43.stl", 30.0, 30.0, 43.0, z0=0.0)
+    res_43 = bambu_cad_preview.inspect_cad(stl_43, profile="detailed-character", render_png=False, receipt_path=tmp_path / "r43.json")
+    assert res_43["verdict"] == "BLOCKED"
+    assert any("70.0mm" in b for b in res_43["blockers"])
+
+    # Same 43mm mesh under simple-block -> PASS
+    res_43_block = bambu_cad_preview.inspect_cad(stl_43, profile="simple-block", render_png=False, receipt_path=tmp_path / "r43b.json")
+    assert res_43_block["verdict"] == "PASS"
+
+    # Floating above Z=0 -> BLOCKED
+    stl_float = _make_box_stl(tmp_path / "float.stl", 30.0, 30.0, 40.0, z0=1.5)
+    res_float = bambu_cad_preview.inspect_cad(stl_float, render_png=False, receipt_path=tmp_path / "rfloat.json")
+    assert res_float["verdict"] == "BLOCKED"
+    assert any("floats above Z=0" in b for b in res_float["blockers"])
+
+    # Non-watertight open edges -> BLOCKED
+    stl_open = _make_box_stl(tmp_path / "open.stl", 30.0, 30.0, 40.0, z0=0.0, drop_last_face=True)
+    res_open = bambu_cad_preview.inspect_cad(stl_open, render_png=False, receipt_path=tmp_path / "ropen.json")
+    assert res_open["verdict"] == "BLOCKED"
+    assert any("not watertight" in b for b in res_open["blockers"])
+
+
+# --- bambu_slice_gate.py tests ---
+
+
+def test_slice_gate_happy_path_relative_export_arg_and_fail_closed_checks(tmp_path: Path) -> None:
+    stl_a = _make_box_stl(tmp_path / "a.stl", 35.0, 35.0, 72.0)
+    stl_b = _make_box_stl(tmp_path / "b.stl", 35.0, 35.0, 72.0)
+    plate = tmp_path / "multi_plate.3mf"
+    _pack_helper(
+        tmp_path,
+        {
+            "preset": "0.24mm Standard @BBL P2S",
+            "flush_multiplier": "0.80",
+            "objects": [
+                {
+                    "name": "A",
+                    "extruder": 1,
+                    "transform": "1 0 0 0 1 0 0 0 1 70.0 120.0 0.0",
+                    "parts": [{"name": "A", "source": str(stl_a), "extruder": 1}],
+                },
+                {
+                    "name": "B",
+                    "extruder": 3,
+                    "transform": "1 0 0 0 1 0 0 0 1 140.0 120.0 0.0",
+                    "parts": [{"name": "B", "source": str(stl_b), "extruder": 3}],
+                },
+            ],
+        },
+        plate,
+    )
+
+    rcpt_path = tmp_path / "cad-preview-receipt.json"
+    receipt = bambu_cad_preview.inspect_cad(plate, profile="detailed-character", render_png=False, receipt_path=rcpt_path)
+    # Mark png_generated=True for happy-path test regardless of CI Pillow availability
+    saved_rcpt = json.loads(rcpt_path.read_text(encoding="utf-8"))
+    saved_rcpt["png_generated"] = True
+    saved_rcpt["png_path"] = str(tmp_path / "turnaround.png")
+    rcpt_path.write_text(json.dumps(saved_rcpt), encoding="utf-8")
+
+    # Fake BambuStudio binary that asserts --export-3mf is bare relative, writes result.json + exported .gcode.3mf with plate_1.png
+    fake_studio = _make_executable(
+        tmp_path / "FakeBambuStudio",
+        "#!/usr/bin/env python3\n"
+        "import json, sys, zipfile\n"
+        "from pathlib import Path\n"
+        "args = sys.argv[1:]\n"
+        "outdir = Path(args[args.index('--outputdir') + 1])\n"
+        "export_arg = args[args.index('--export-3mf') + 1]\n"
+        "assert '/' not in export_arg and '\\\\' not in export_arg, f'non-relative export arg: {export_arg}'\n"
+        "outdir.mkdir(parents=True, exist_ok=True)\n"
+        "(outdir / 'result.json').write_text(json.dumps({\n"
+        "    'return_code': 0,\n"
+        "    'warning_message': '',\n"
+        "    'sliced_plates': [{'prediction': 3600, 'weight': 42.0, 'filaments': [{'id': 1, 'total_used_g': 20.0}, {'id': 3, 'total_used_g': 22.0}]}]\n"
+        "}))\n"
+        "with zipfile.ZipFile(outdir / export_arg, 'w') as zf:\n"
+        "    zf.writestr('Metadata/plate_1.png', b'\\x89PNG\\r\\n\\x1a\\nFAKE')\n",
+    )
+    status_file = tmp_path / "status.json"
+    status_file.write_text(json.dumps(_sample_raw_status(remain_slot4=80, remain_slot3=60)), encoding="utf-8")
+
+    out_dir = tmp_path / "slice_out"
+    report = bambu_slice_gate.run_slice_gate(
+        input_path=plate,
+        output_dir=out_dir,
+        export_name=str(tmp_path / "abs_should_be_stripped" / "final_plate.gcode.3mf"),
+        bambu_studio_bin=fake_studio,
+        cad_receipt=rcpt_path,
+        status_file=str(status_file),
+    )
+    assert report["verdict"] == "PROCEED", report
+    assert report["export_3mf_arg"] == "final_plate.gcode.3mf"
+    assert "/" not in report["export_3mf_arg"]
+    assert report["plate_preview_png"] is not None
+    assert Path(report["plate_preview_png"]).is_file()
+
+    # Multi-color plate cannot bypass CAD receipt with --skip-cad-receipt
+    blocked_skip = bambu_slice_gate.run_slice_gate(
+        input_path=plate,
+        output_dir=tmp_path / "out_skip",
+        bambu_studio_bin=fake_studio,
+        skip_cad_receipt=True,
+    )
+    assert blocked_skip["verdict"] == "BLOCKED"
+    assert any("disallowed for multi-color" in b for b in blocked_skip["blockers"])
+
+    # Stale receipt SHA-256 must block
+    stale_rcpt = tmp_path / "stale-receipt.json"
+    saved_rcpt["input_sha256"] = "0" * 64
+    stale_rcpt.write_text(json.dumps(saved_rcpt), encoding="utf-8")
+    blocked_stale = bambu_slice_gate.run_slice_gate(
+        input_path=plate,
+        output_dir=tmp_path / "out_stale",
+        bambu_studio_bin=fake_studio,
+        cad_receipt=stale_rcpt,
+    )
+    assert blocked_stale["verdict"] == "BLOCKED"
+    assert any("SHA-256 mismatch" in b for b in blocked_stale["blockers"])
+
+    # Warning message in result.json must block even when return_code == 0
+    warn_json = tmp_path / "warn_result.json"
+    warn_json.write_text(
+        json.dumps({"return_code": 0, "warning_message": "Floating cantilever detected on object A", "sliced_plates": []}),
+        encoding="utf-8",
+    )
+    blocked_warn = bambu_slice_gate.run_slice_gate(
+        input_path=plate,
+        output_dir=tmp_path / "out_warn",
+        cad_receipt=rcpt_path,
+        mock_result_json=warn_json,
+    )
+    assert blocked_warn["verdict"] == "BLOCKED"
+    assert any("slice warning" in b for b in blocked_warn["blockers"])
+
+    # Missing exported archive must block even when result.json has return_code=0,
+    # and any stale plate_1.png from a prior run must be purged rather than reused.
+    no_archive_studio = _make_executable(
+        tmp_path / "NoArchiveStudio",
+        "#!/usr/bin/env python3\n"
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        "args = sys.argv[1:]\n"
+        "outdir = Path(args[args.index('--outputdir') + 1])\n"
+        "outdir.mkdir(parents=True, exist_ok=True)\n"
+        "(outdir / 'result.json').write_text(json.dumps({'return_code': 0, 'warning_message': '', 'sliced_plates': []}))\n",
+    )
+    stale_dir = tmp_path / "stale_out"
+    stale_dir.mkdir()
+    (stale_dir / "plate_1.png").write_bytes(b"\x89PNG\r\n\x1a\nOLDSTALE")
+    blocked_no_archive = bambu_slice_gate.run_slice_gate(
+        input_path=plate,
+        output_dir=stale_dir,
+        bambu_studio_bin=no_archive_studio,
+        cad_receipt=rcpt_path,
+    )
+    assert blocked_no_archive["verdict"] == "BLOCKED"
+    assert not (stale_dir / "plate_1.png").exists()
+    assert any("missing" in b.lower() for b in blocked_no_archive["blockers"])
+
+    # Corrupt exported archive must block
+    corrupt_dir = tmp_path / "corrupt_out"
+    corrupt_dir.mkdir()
+    (corrupt_dir / "multi_plate.gcode.3mf").write_bytes(b"not-a-zip")
+    ok_res_json = tmp_path / "ok_result.json"
+    ok_res_json.write_text(json.dumps({"return_code": 0, "warning_message": "", "sliced_plates": []}), encoding="utf-8")
+    blocked_corrupt = bambu_slice_gate.run_slice_gate(
+        input_path=plate,
+        output_dir=corrupt_dir,
+        cad_receipt=rcpt_path,
+        mock_result_json=ok_res_json,
+    )
+    assert blocked_corrupt["verdict"] == "BLOCKED"
+    assert any("corrupt" in b.lower() for b in blocked_corrupt["blockers"])
+
+    # Export path aliasing the input .3mf must fail BEFORE deleting anything, leaving source intact
+    input_bytes_before = plate.read_bytes()
+    with pytest.raises(ValueError, match="resolves to the input file"):
+        bambu_slice_gate.run_slice_gate(
+            input_path=plate,
+            output_dir=plate.parent,
+            export_name=plate.name,
+            bambu_studio_bin=fake_studio,
+            cad_receipt=rcpt_path,
+        )
+    assert plate.is_file() and plate.read_bytes() == input_bytes_before
+
+    # Single-color utility part CAN pass with --skip-cad-receipt
+    single_plate = tmp_path / "single.3mf"
+    _pack_helper(
+        tmp_path,
+        {
+            "preset": "0.24mm Standard @BBL P2S",
+            "objects": [
+                {
+                    "name": "Bracket",
+                    "extruder": 1,
+                    "transform": "1 0 0 0 1 0 0 0 1 128.0 128.0 0.0",
+                    "parts": [{"name": "Bracket", "source": str(stl_a), "extruder": 1}],
+                }
+            ],
+        },
+        single_plate,
+    )
+    ok_single = bambu_slice_gate.run_slice_gate(
+        input_path=single_plate,
+        output_dir=tmp_path / "out_single",
+        bambu_studio_bin=fake_studio,
+        skip_cad_receipt=True,
+    )
+    assert ok_single["verdict"] == "PROCEED", ok_single
+    assert ok_single["cad_receipt"]["skipped"] is True
+
+
+def test_preflight_decodes_tray_exist_bits_missed_rfid_and_ssdp_retry(tmp_path: Path) -> None:
+    raw = _sample_raw_status()
+    raw["ams"]["ams"]["tray_exist_bits"] = "f"
+    raw["ams"]["ams"]["tray_is_bbl_bits"] = "3"
+    raw["ams"]["ams"]["tray_read_done_bits"] = "7"
+    raw["ams"]["ams"]["ams"][0]["tray"][2] = {"id": "2", "state": 9}
+    raw["ams"]["ams"]["ams"][0]["tray"][3] = {"id": "3", "state": 1}
+
+    norm = bambu_preflight.normalize_printer_status(raw)
+    assert norm["ams_slots"][0]["present"] is True
+    assert norm["ams_slots"][0]["rfid_verified"] is True
+    assert norm["ams_slots"][0]["needs_manual_assignment"] is False
+    assert norm["ams_slots"][2]["present"] is True
+    assert norm["ams_slots"][2]["rfid_verified"] is False
+    assert norm["ams_slots"][2]["needs_manual_assignment"] is True
+    assert norm["ams_slots"][3]["present"] is True
+    assert norm["ams_slots"][3]["needs_manual_assignment"] is True
+
+    runway = bambu_preflight.evaluate_runway({1: 10.0, 3: 50.0}, norm)
+    assert runway["verdict"] == "BLOCKED"
+    assert any("without RFID/material assignment" in b for b in runway["blockers"])
+
+    # Transient SSDP miss on first call succeeds cleanly on automatic retry
+    counter_file = tmp_path / "calls.txt"
+    flaky_cli = _make_executable(
+        tmp_path / "flaky_bambu",
+        "#!/usr/bin/env python3\n"
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        f"p = Path({str(counter_file)!r})\n"
+        "n = int(p.read_text()) if p.exists() else 0\n"
+        "p.write_text(str(n + 1))\n"
+        "if n == 0:\n"
+        "    sys.stderr.write('SSDP timeout\\n')\n"
+        "    sys.exit(1)\n"
+        f"print(json.dumps({json.dumps(_sample_raw_status())}))\n",
+    )
+    recovered = bambu_preflight.fetch_status(cli_override=str(flaky_cli), ssdp_retry_delay=0.0)
+    assert recovered["state"] == "IDLE"
+    assert int(counter_file.read_text()) == 2
+
+
+def test_slice_gate_accepts_benign_success_string_and_reads_slice_info_metrics(tmp_path: Path) -> None:
+    stl_a = _make_box_stl(tmp_path / "part.stl", 30.0, 30.0, 40.0)
+    single_plate = tmp_path / "part_plate.3mf"
+    _pack_helper(
+        tmp_path,
+        {
+            "preset": "0.20mm Standard @BBL P2S",
+            "objects": [
+                {
+                    "name": "Part",
+                    "extruder": 1,
+                    "transform": "1 0 0 0 1 0 0 0 1 128.0 128.0 0.0",
+                    "parts": [{"name": "Part", "source": str(stl_a), "extruder": 1}],
+                }
+            ],
+        },
+        single_plate,
+    )
+    bambu29_studio = _make_executable(
+        tmp_path / "Bambu29Studio",
+        "#!/usr/bin/env python3\n"
+        "import json, sys, zipfile\n"
+        "from pathlib import Path\n"
+        "args = sys.argv[1:]\n"
+        "outdir = Path(args[args.index('--outputdir') + 1])\n"
+        "export_arg = args[args.index('--export-3mf') + 1]\n"
+        "outdir.mkdir(parents=True, exist_ok=True)\n"
+        "(outdir / 'result.json').write_text(json.dumps({\n"
+        "    'return_code': 0,\n"
+        "    'error_string': 'Success.',\n"
+        "    'warning_message': '',\n"
+        "    'sliced_plates': [{'filaments': [{'id': 1, 'total_used_g': 15.0}]}]\n"
+        "}))\n"
+        "with zipfile.ZipFile(outdir / export_arg, 'w') as zf:\n"
+        "    zf.writestr('Metadata/plate_1.png', b'\\x89PNG\\r\\n\\x1a\\nFAKE')\n"
+        "    zf.writestr('Metadata/slice_info.config', "
+        "'<config><plate><metadata key=\"prediction\" value=\"5540\"/><metadata key=\"weight\" value=\"22.25\"/></plate></config>')\n",
+    )
+    res = bambu_slice_gate.run_slice_gate(
+        input_path=single_plate,
+        output_dir=tmp_path / "b29_out",
+        bambu_studio_bin=bambu29_studio,
+        skip_cad_receipt=True,
+    )
+    assert res["verdict"] == "PROCEED", res
+    assert res["slice_summary"]["prediction_seconds"] == 5540
+    assert res["slice_summary"]["weight_g"] == 22.25
+
+
+def test_audit_emits_arachne_and_coarse_multicolor_warnings(tmp_path: Path) -> None:
+    stl_a = _make_box_stl(tmp_path / "a.stl", 30.0, 30.0, 40.0)
+    stl_b = _make_box_stl(tmp_path / "b.stl", 30.0, 30.0, 40.0)
+    plate = tmp_path / "warn_plate.3mf"
+    _pack_helper(
+        tmp_path,
+        {
+            "preset": "0.24mm Standard @BBL P2S",
+            "flush_multiplier": "0.85",
+            "project_overrides": {"wall_generator": "arachne"},
+            "objects": [
+                {
+                    "name": "MultiWarn",
+                    "extruder": 1,
+                    "transform": "1 0 0 0 1 0 0 0 1 100.0 100.0 0.0",
+                    "parts": [
+                        {"name": "A", "source": str(stl_a), "extruder": 1},
+                        {"name": "B", "source": str(stl_b), "extruder": 3},
+                    ],
+                }
+            ],
+        },
+        plate,
+    )
+    audit = bambu_3mf_pack.audit_3mf(plate)
+    assert audit["verdict"] == "PROCEED"
+    assert any("arachne" in w.lower() for w in audit["warnings"])
+    assert any("0.24mm" in w for w in audit["warnings"])
