@@ -10,12 +10,19 @@ import json
 import os
 import re
 import struct
+import sys
 import tempfile
 import uuid
 import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
 from typing import Any, Dict, FrozenSet, List, Mapping, Optional, Sequence, Tuple
+
+_SCRIPT_DIR = Path(__file__).resolve().parent
+if str(_SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPT_DIR))
+
+import bambu_cad_preview  # noqa: E402
 
 
 OFFICIAL_P2S_PRESETS = frozenset(
@@ -565,29 +572,71 @@ def _load_project_settings(template_3mf: Optional[Path], template_json: Optional
     return json.loads(cfg_path.read_text(encoding="utf-8"))
 
 
+def _compute_pause_layers(pause_z_mm: Sequence[float], initial_layer_h: float, layer_h: float) -> List[Dict[str, Any]]:
+    """Map requested pause Z heights (mm) to 1-based Bambu Studio layer numbers."""
+    layers: List[Dict[str, Any]] = []
+    init_h = max(initial_layer_h, 0.04)
+    lh = max(layer_h, 0.04)
+    for z_val in sorted(set(float(z) for z in pause_z_mm)):
+        if z_val <= 0.0:
+            raise ValueError(f"pause_z height must be > 0mm, got {z_val}")
+        if z_val <= init_h:
+            layer_num = 1
+        else:
+            layer_num = 1 + int(round((z_val - init_h) / lh))
+        layers.append({"z_mm": round(z_val, 3), "layer": max(1, layer_num)})
+    return layers
+
+
 def pack_from_manifest(
     manifest_path: Path,
     out_path: Path,
     template_3mf: Optional[Path] = None,
     template_json: Optional[Path] = None,
+    mode: Optional[str] = None,
+    material: Optional[str] = None,
+    auto_brim: bool = True,
+    pause_z: Optional[Sequence[float]] = None,
 ) -> Dict[str, Any]:
     """Build a complete Bambu Studio .3mf archive from a JSON plate manifest."""
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     base_dir = manifest_path.parent
     proj = _load_project_settings(template_3mf, template_json)
 
-    preset = str(manifest.get("preset") or "0.24mm Standard @BBL P2S")
+    resolved_mode = str(mode or manifest.get("mode") or "art").strip().lower()
+    if resolved_mode not in ("art", "functional", "hueforge"):
+        raise ValueError(f"Unsupported pack mode {resolved_mode!r}; expected art, functional, or hueforge")
+    resolved_material = str(material or manifest.get("material") or "pla").strip().lower()
+
+    default_preset = "0.08mm High Quality @BBL P2S" if resolved_mode == "hueforge" else "0.24mm Standard @BBL P2S"
+    preset = str(manifest.get("preset") or default_preset)
     if preset not in OFFICIAL_P2S_PRESETS:
         raise ValueError(f"Unsupported preset {preset!r}; expected one of {sorted(OFFICIAL_P2S_PRESETS)}")
     layer_height = str(manifest.get("layer_height") or preset.split("mm", 1)[0])
     proj["print_settings_id"] = preset
     proj["inherits"] = preset
     proj["layer_height"] = layer_height
-    proj["initial_layer_print_height"] = layer_height
+    proj["initial_layer_print_height"] = "0.16" if resolved_mode == "hueforge" else layer_height
     proj["flush_multiplier"] = str(manifest.get("flush_multiplier", "0.80"))
     proj["enable_prime_tower"] = "1"
     proj["timelapse_type"] = "0"
-    for key, val in (manifest.get("project_overrides") or {}).items():
+
+    mode_notes: List[str] = []
+    if resolved_mode == "functional":
+        proj["sparse_infill_pattern"] = "gyroid"
+        proj["sparse_infill_density"] = "10%"
+        proj["wall_loops"] = "3"
+        mode_notes.append("functional mode: gyroid 10% infill, 3 wall loops")
+    elif resolved_mode == "hueforge":
+        proj["layer_height"] = "0.08"
+        proj["initial_layer_print_height"] = "0.16"
+        proj["sparse_infill_density"] = "100%"
+        proj["sparse_infill_pattern"] = "alignedrectilinear"
+        proj["enable_support"] = "0"
+        mode_notes.append("hueforge mode: 0.08mm layers, 0.16mm first layer, 100% alignedrectilinear, zero supports")
+
+    explicit_overrides = dict(manifest.get("project_overrides") or {})
+    for key, val in explicit_overrides.items():
         proj[key] = val if isinstance(val, (list, dict)) else str(val)
 
     objects_spec = manifest.get("objects") or []
@@ -600,6 +649,7 @@ def pack_from_manifest(
     model_settings_objs: List[str] = []
     plate_instances_xml: List[str] = []
     rels_3d: List[str] = []
+    brim_triggers: List[Dict[str, Any]] = []
 
     next_part_id = 1
     next_root_id = 100
@@ -614,6 +664,8 @@ def pack_from_manifest(
         ms_parts_xml: List[str] = []
         sub_objs_xml: List[str] = []
         total_faces = 0
+        merged_verts: List[Tuple[float, float, float]] = []
+        merged_faces: List[Tuple[int, int, int]] = []
         parts = spec.get("parts") or []
         if not parts:
             raise ValueError(f"Object {spec.get('name', idx)!r} has no parts")
@@ -639,6 +691,10 @@ def pack_from_manifest(
             else:
                 raise ValueError(f"Unsupported part mesh format {src_path.name}; use .stl or .npz")
 
+            v_off = len(merged_verts)
+            merged_verts.extend(verts)
+            merged_faces.extend((a + v_off, b + v_off, c + v_off) for a, b, c in faces)
+
             total_faces += fc
             comp_xml.append(
                 f'    <component p:path="{obj_rel_path}" objectid="{part_id}" p:UUID="{c_uuid}" '
@@ -654,6 +710,14 @@ def pack_from_manifest(
                 f'facets_removed="0" facets_reversed="0" backwards_edges="0"/>\n'
                 f'    </part>'
             )
+
+        item_tf_str = str(spec.get("transform", "1 0 0 0 1 0 0 0 1 128.0 128.0 0.0"))
+        if auto_brim and merged_verts and merged_faces:
+            world_verts = _apply_affine_3x4(merged_verts, item_tf_str)
+            for finding in bambu_cad_preview.check_mesh_brim_triggers(
+                world_verts, merged_faces, material=resolved_material, object_name=str(spec["name"])
+            ):
+                brim_triggers.append(finding.to_dict())
 
         obj_model_files[f"3D/Objects/object_{obj_file_idx}.model"] = (
             '<?xml version="1.0" encoding="UTF-8"?>\n'
@@ -684,7 +748,7 @@ def pack_from_manifest(
         )
         build_items_xml.append(
             f'  <item objectid="{root_id}" p:UUID="{item_uuid}" '
-            f'transform="{spec.get("transform", "1 0 0 0 1 0 0 0 1 128.0 128.0 0.0")}" printable="1"/>'
+            f'transform="{html.escape(item_tf_str, quote=True)}" printable="1"/>'
         )
         obj_name_esc = html.escape(str(spec["name"]), quote=True)
         model_settings_objs.append(
@@ -701,6 +765,43 @@ def pack_from_manifest(
             f'      <metadata key="instance_id" value="0"/>\n'
             f'      <metadata key="identify_id" value="{100 + idx}"/>\n'
             f'    </model_instance>'
+        )
+
+    # Geometry-driven auto-brim escalation unless caller explicitly set brim overrides
+    auto_brim_applied = False
+    if auto_brim and brim_triggers and "brim_type" not in explicit_overrides and "brim_width" not in explicit_overrides:
+        proj["brim_type"] = "outer_only"
+        proj["brim_width"] = "5"
+        auto_brim_applied = True
+        rules = sorted({t["rule"] for t in brim_triggers})
+        mode_notes.append(f"auto-brim enabled (outer_only, 5mm) triggered by: {', '.join(rules)}")
+
+    # Embedded hardware pause-layer G-code metadata (M400 U1 pauses Bambu printers cleanly)
+    raw_pauses = list(manifest.get("pause_z") or []) + list(pause_z or [])
+    pause_layers: List[Dict[str, Any]] = []
+    custom_gcode_xml: Optional[str] = None
+    if raw_pauses:
+        pause_layers = _compute_pause_layers(
+            raw_pauses,
+            initial_layer_h=float(proj.get("initial_layer_print_height") or proj.get("layer_height") or 0.2),
+            layer_h=float(proj.get("layer_height") or 0.2),
+        )
+        layer_entries = "\n".join(
+            f'    <layer top_z="{pl["z_mm"]:.3f}" type="2" extruder="1" color="" extra="M400 U1"/>'
+            for pl in pause_layers
+        )
+        custom_gcode_xml = (
+            '<?xml version="1.0" encoding="utf-8"?>\n'
+            '<custom_gcodes_per_layer>\n'
+            '  <plate>\n'
+            '    <plate_info id="1"/>\n'
+            f'{layer_entries}\n'
+            '    <mode value="SingleAsMulti"/>\n'
+            '  </plate>\n'
+            '</custom_gcodes_per_layer>\n'
+        )
+        mode_notes.append(
+            "embedded pause layers: " + ", ".join(f"L{pl['layer']} (Z={pl['z_mm']}mm)" for pl in pause_layers)
         )
 
     plate_name = html.escape(str(manifest.get("plate_name") or out_path.stem), quote=True)
@@ -768,11 +869,19 @@ def pack_from_manifest(
             zout.writestr(rel_file, xml)
         zout.writestr("Metadata/model_settings.config", model_settings_xml)
         zout.writestr("Metadata/project_settings.config", json.dumps(proj, indent=2))
+        if custom_gcode_xml is not None:
+            zout.writestr("Metadata/custom_gcode_per_layer.xml", custom_gcode_xml)
 
     return {
         "verdict": "PROCEED",
         "output": str(out_path),
         "preset": preset,
+        "mode": resolved_mode,
+        "material": resolved_material,
+        "auto_brim_applied": auto_brim_applied,
+        "brim_triggers": brim_triggers,
+        "pause_layers": pause_layers,
+        "notes": mode_notes,
         "object_count": len(objects_spec),
         "bytes": out_path.stat().st_size,
     }
@@ -797,6 +906,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_pack.add_argument("--output", required=True, help="Output .3mf path.")
     p_pack.add_argument("--template-3mf", default=None, help="Optional reference .3mf to source project_settings.config.")
     p_pack.add_argument("--template-json", default=None, help="Optional JSON template overriding the bundled P2S template.")
+    p_pack.add_argument("--mode", choices=("art", "functional", "hueforge"), default=None, help="Preset optimization mode (default art or manifest mode).")
+    p_pack.add_argument("--material", choices=("pla", "petg", "abs", "asa", "pc", "pp"), default=None, help="Filament material for warp-risk auto-brim scaling.")
+    p_pack.add_argument("--no-auto-brim", action="store_true", help="Disable automatic 5mm outer brim on warp_risk/stability findings.")
+    p_pack.add_argument("--pause-z", action="append", type=float, default=[], help="Insert Bambu M400 U1 pause at Z height in mm (repeatable, for embedded magnets/nuts).")
 
     args = parser.parse_args(argv)
     try:
@@ -817,6 +930,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                 Path(args.output),
                 template_3mf=Path(args.template_3mf) if args.template_3mf else None,
                 template_json=Path(args.template_json) if args.template_json else None,
+                mode=args.mode,
+                material=args.material,
+                auto_brim=not args.no_auto_brim,
+                pause_z=args.pause_z,
             )
             print(json.dumps(res, indent=2))
             return 0

@@ -68,7 +68,29 @@ These rules encode physical 0.4 mm FDM nozzle limits, AMS color constraints, and
 - **Rear hardware cavity collision checks:** When a clicker button sits high on a wall plaque, explicitly verify >= 3.5 mm solid wall between the top keyhole hanger (`Z = 0..5.8 mm`), the switch pin cavity (`16 x 16 mm`), and the outer edge.
 - **Design for glue-free dry-fit testing:** Size tile cutouts slightly wider than press-fit keycaps (`>= 0.60 mm` radial gap) so users can drop the art tile in dry, test the switch click, and lift the tile straight back out over the installed cap before gluing.
 
-## 10. Honest preview calibration & mandatory 4-angle CAD verification before slicing
+## 10. Honest preview calibration & mandatory multi-angle + cross-section CAD verification
 
-- Every multi-color build or packed `.3mf` must go through `bambu_cad_preview.py inspect`, which checks watertightness, `Z=0` contact, and height floor, renders a 4-panel colored turnaround PNG (Front, 3/4 Left, 3/4 Right, Rear), and writes a SHA-256-bound `cad-preview-receipt.json`.
-- Before printing any new sculptural or relief design, show the user a **truthful physical preview** (raking-light Beer-Lambert optical simulation for HueForge plaques, or a zoomed Bambu Studio Preview toolpath screenshot showing actual layer steps and supports) rather than relying solely on glossy AI concept art.
+- Every multi-color build or packed `.3mf` must go through `bambu_cad_preview.py inspect`, which runs the full FDM physics suite (`solids`, `mesh`, `build_volume`, `floating`, `overhang`, `min_wall`, `hole_ceiling`, `warp_risk`, `stability`, `pin`, and `character_scale`), renders multi-angle PNGs (`--views turnaround|operator|full`) with depth-tested crease edge strokes and optional cross-section slicing (`--cut AXIS=MM`), and writes a SHA-256-bound `cad-preview-receipt.json`.
+- Before printing any new sculptural, clicker, or cavity design, inspect both an underside/top view (`--views operator`) and a cross-section cut (`--cut z=...` or `--cut x=0`) to confirm internal wall thicknesses, switch sockets, magnet pockets, and joint gaps, or open the offline interactive viewer via `bambu_viewer.py serve`.
+
+## 11. Mechanical FDM physics rules (zero-support geometry, fasteners, flex, and warp)
+
+- **Sacrificial 2-layer bridge counterbores and hex nut pockets:** Never float a smaller screw bore on a flat ceiling above a bed-side counterbore or nut pocket (`hole_ceiling`). Step the transition with two sacrificial bridge layers (slot across pocket, then 90-degree square opening) using `cad_lib.counterbore` or `cad_lib.nut_pocket` so it prints cleanly with zero supports. Size hex nut pockets across flats + `0.20 mm` (never across corners).
+- **45-degree corbel rule:** Support-free means no downward surface overhangs steeper than 45 degrees. Carry protruding shelves on a 4-6 mm front vertical tip followed by an exact 45-degree slope back into the body (`cad_lib.corbel`).
+- **Horizontal holes:** Keep horizontal bores circular up to `16 mm` diameter (short crowns bridge cleanly); above `16 mm`, add a 30-degree self-supporting low roof (`cad_lib.horizontal_hole`). Avoid printed holes under `2.0 mm` diameter (model a `1 mm` center dimple and drill to size).
+- **Load-path cantilever reinforcement (projection-to-height ratio):**
+  - `<= 1.5x`: 3 mm inside-corner relief + 1 mm exposed chamfers.
+  - `1.5 - 2.5x`: outer-end truncated-quadrilateral gussets (6 mm vertical front tip, never sharp knife-edge triangles).
+  - `> 2.5x`: increase mounting back height until under `2.5x`, then add outer-end gussets.
+- **Skinny vertical pins (`< 5 mm` diameter):** A tall vertical pin under `5 mm` across is hollow perimeters loaded across layer welds and snaps at the base. Thicken `>= 5 mm`, add a base chamfer, or press in a steel dowel pin.
+- **Snap-fit arms bend in-plane, never across Z layers:** Print flexing arms flat on the bed so continuous extruded strands carry bending. Check cantilever root strain `y * t / (k * L^2)` (`k = 1.09` tapered to half thickness at tip, `0.67` uniform) against material limits (`PLA 1.0%`, `ABS/ASA 1.5%`, `PETG 2.5%`; multiply by `0.60` for repeated snaps), keep width `>= 5 mm`, length `>= 10 * t`, and give engaged catches `0.50 mm` resting clearance so plastic does not creep (`cad_lib.snap_arm`).
+- **Warp risk and auto-brim escalation:** Large first layers peel sharp corners as they cool (`> 20,000 mm^2` in PLA/PETG, `> 4,000 mm^2` in ABS/ASA, `> 2,500 mm^2` in PC/PP). Round vertical corners `>= 8 mm`, rib large floors, or let `bambu_3mf_pack.py pack` auto-enable a `5 mm` outer brim.
+- **Press-fit vs embedded magnets and lettering depth:**
+  - Press-fit magnet pockets add `+0.20 mm` clearance on diameter/sides with `>= 1.2 mm` surrounding plastic. Embedded magnet/nut cavities leave a `0.60 mm` (3-layer) cover and declare `--pause-z` in `bambu_3mf_pack.py pack` so the printer pauses cleanly (`M400 U1`).
+  - Flush multi-color lettering/inlays must be `>= 0.60 mm` deep (3 layers) to prevent color show-through. Never put raised lettering on the `Z=0` bed face (use `flush` or `engraved`).
+
+## 12. Measurement provenance, stepped fit tests, and Part Design Cards
+
+- **Ask for real measurements; never improvise a mating dimension.** Record real-world dimensions and their source in `measurements.json` via `bambu_measurements.py record` (flagging untested clearances with `--provisional`). Use `bambu_measurements.py lookup` for ISO fasteners (`M2`-`M8`), printed fit clearances (`press 0.1`, `snug 0.2`, `moving 0.3`, `free 0.5 mm`), and proven Bambu P2S hardware specs.
+- **Stepped tolerance coupons before long prints:** Before committing a multi-hour housing with an untested press/snug/moving clearance, generate a 10-minute 5-step labeled coupon with `bambu_fit_test.py --kind bore|slot|peg`, print it, and run `bambu_measurements.py confirm` so future projects on the same `(printer, material, nozzle)` start from the empirically proven clearance (`bambu_measurements.py suggest`).
+- **Part Design Card (`<part>.card.md`) for reusable builds:** Keep a short companion card next to reusable CAD scripts with four sections: `What it is`, `Design notes`, `Don't` (explicitly listing tried-and-rejected geometry changes so future edits never re-introduce retired mistakes), and `Accepted baselines` (matching `--accept RULE=COUNT` flags).

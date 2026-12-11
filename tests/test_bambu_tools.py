@@ -19,8 +19,11 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 import bambu_3mf_pack  # noqa: E402
 import bambu_cad_preview  # noqa: E402
+import bambu_fit_test  # noqa: E402
+import bambu_measurements  # noqa: E402
 import bambu_preflight  # noqa: E402
 import bambu_slice_gate  # noqa: E402
+import bambu_viewer  # noqa: E402
 
 
 def _make_box_stl(path: Path, dx: float, dy: float, dz: float, z0: float = 0.0, drop_last_face: bool = False) -> Path:
@@ -876,3 +879,313 @@ def test_audit_emits_arachne_and_coarse_multicolor_warnings(tmp_path: Path) -> N
     assert audit["verdict"] == "PROCEED"
     assert any("arachne" in w.lower() for w in audit["warnings"])
     assert any("0.24mm" in w for w in audit["warnings"])
+
+
+# --- v2 FDM physics checks, views, cross-section, auto-brim, measurements, fit tests, and viewer ---
+
+
+def _write_multi_box_stl(path: Path, boxes: list) -> Path:
+    """Write an ASCII STL containing multiple axis-aligned watertight boxes: [(x0,x1,y0,y1,z0,z1), ...]."""
+    lines = ["solid multi"]
+    tri_idx = [
+        (0, 2, 1), (0, 3, 2),
+        (4, 5, 6), (4, 6, 7),
+        (0, 1, 5), (0, 5, 4),
+        (2, 3, 7), (2, 7, 6),
+        (0, 4, 7), (0, 7, 3),
+        (1, 2, 6), (1, 6, 5),
+    ]
+    for x0, x1, y0, y1, z0, z1 in boxes:
+        v = [
+            (x0, y0, z0), (x1, y0, z0), (x1, y1, z0), (x0, y1, z0),
+            (x0, y0, z1), (x1, y0, z1), (x1, y1, z1), (x0, y1, z1),
+        ]
+        for a, b, c in tri_idx:
+            lines.append("  facet normal 0 0 1")
+            lines.append("    outer loop")
+            for idx in (a, b, c):
+                x, y, z = v[idx]
+                lines.append(f"      vertex {x:.4f} {y:.4f} {z:.4f}")
+            lines.append("    endloop")
+            lines.append("  endfacet")
+    lines.append("endsolid multi")
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return path
+
+
+def test_cad_preview_v2_physics_rules_and_baseline_acceptance(tmp_path: Path) -> None:
+    # 1. Clean 20x20x20 cube -> zero findings
+    cube = _make_box_stl(tmp_path / "cube.stl", 20.0, 20.0, 20.0, z0=0.0)
+    r_cube = bambu_cad_preview.inspect_cad(cube, render_png=False, receipt_path=tmp_path / "r_cube.json")
+    assert r_cube["verdict"] == "PASS"
+    assert r_cube["findings"] == []
+
+    # 2. Disconnected two shells + floating second shell -> triggers solids (fail) and floating (fail)
+    two_shells = _write_multi_box_stl(
+        tmp_path / "two.stl",
+        [(0.0, 20.0, 0.0, 20.0, 0.0, 10.0), (40.0, 50.0, 0.0, 10.0, 5.0, 15.0)],
+    )
+    r_two = bambu_cad_preview.inspect_cad(two_shells, render_png=False, receipt_path=tmp_path / "r_two.json")
+    assert r_two["verdict"] == "BLOCKED"
+    rules_two = {f["rule"] for f in r_two["findings"]}
+    assert "solids" in rules_two
+    assert "floating" in rules_two
+
+    # 3. Oversized build volume -> triggers build_volume (fail)
+    huge = _make_box_stl(tmp_path / "huge.stl", 280.0, 40.0, 10.0, z0=0.0)
+    r_huge = bambu_cad_preview.inspect_cad(huge, render_png=False, receipt_path=tmp_path / "r_huge.json")
+    assert r_huge["verdict"] == "BLOCKED"
+    assert any(f["rule"] == "build_volume" and f["severity"] == "fail" for f in r_huge["findings"])
+
+    # 4. Thin wall (0.5mm slab) -> triggers min_wall (warn); skipped under profile='hueforge' and suppressible via accepted
+    thin = _make_box_stl(tmp_path / "thin.stl", 20.0, 20.0, 0.5, z0=0.0)
+    r_thin = bambu_cad_preview.inspect_cad(thin, render_png=False, receipt_path=tmp_path / "r_thin.json")
+    assert any(f["rule"] == "min_wall" and f["severity"] == "warn" for f in r_thin["findings"])
+    r_hf = bambu_cad_preview.inspect_cad(thin, profile="hueforge", render_png=False, receipt_path=tmp_path / "r_hf.json")
+    assert not any(f["rule"] == "min_wall" for f in r_hf["findings"])
+    r_acc = bambu_cad_preview.inspect_cad(thin, accepted={"min_wall": 1}, render_png=False, receipt_path=tmp_path / "r_acc.json")
+    assert not any(f["rule"] == "min_wall" for f in r_acc["findings"])
+    assert any(f["rule"] == "min_wall" for f in r_acc["accepted_findings"])
+
+    # 5. Warp risk: 100x100mm slab (10,000 mm2) is fine in PLA (<20,000) but triggers warp_risk in ABS (>4,000)
+    slab = _make_box_stl(tmp_path / "slab.stl", 100.0, 100.0, 6.0, z0=0.0)
+    r_pla = bambu_cad_preview.inspect_cad(slab, material="pla", render_png=False, receipt_path=tmp_path / "r_pla.json")
+    assert not any(f["rule"] == "warp_risk" for f in r_pla["findings"])
+    r_abs = bambu_cad_preview.inspect_cad(slab, material="abs", render_png=False, receipt_path=tmp_path / "r_abs.json")
+    assert any(f["rule"] == "warp_risk" for f in r_abs["findings"])
+
+    # 6. Stability: tall 150x8x8 tower -> triggers stability (warn)
+    tower = _make_box_stl(tmp_path / "tower.stl", 8.0, 8.0, 150.0, z0=0.0)
+    r_tower = bambu_cad_preview.inspect_cad(tower, render_png=False, receipt_path=tmp_path / "r_tower.json")
+    assert any(f["rule"] == "stability" for f in r_tower["findings"])
+
+    # 7. Skinny pin: 3x3x18mm vertical spike -> triggers pin (warn)
+    pin_stl = _make_box_stl(tmp_path / "pin.stl", 3.0, 3.0, 18.0, z0=0.0)
+    r_pin = bambu_cad_preview.inspect_cad(pin_stl, render_png=False, receipt_path=tmp_path / "r_pin.json")
+    assert any(f["rule"] == "pin" for f in r_pin["findings"])
+
+    # 8. Steep overhang shelf (grounded base + protruding upper ledge at Z=10mm) -> triggers overhang (warn)
+    overhang_stl = _write_multi_box_stl(
+        tmp_path / "overhang.stl",
+        [(0.0, 10.0, 0.0, 20.0, 0.0, 14.0), (10.0, 30.0, 0.0, 20.0, 10.0, 14.0)],
+    )
+    r_oh = bambu_cad_preview.inspect_cad(overhang_stl, render_png=False, receipt_path=tmp_path / "r_oh.json")
+    assert any(f["rule"] == "overhang" for f in r_oh["findings"])
+
+
+def test_cad_preview_operator_views_and_cross_section_cut(tmp_path: Path) -> None:
+    cube = _make_box_stl(tmp_path / "cut_cube.stl", 24.0, 24.0, 24.0, z0=0.0)
+    op_png = tmp_path / "operator.png"
+    r_op = bambu_cad_preview.inspect_cad(
+        cube,
+        views="operator",
+        cut="z=12.0",
+        render_png=True,
+        out_png=op_png,
+        receipt_path=tmp_path / "r_op.json",
+    )
+    assert r_op["verdict"] == "PASS"
+    assert r_op["views"] == "operator"
+    assert r_op["cut"] == "Z=12"
+    assert op_png.is_file() and op_png.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+
+    full_png = tmp_path / "full.png"
+    r_full = bambu_cad_preview.inspect_cad(
+        cube,
+        views="full",
+        render_png=True,
+        out_png=full_png,
+        receipt_path=tmp_path / "r_full.json",
+    )
+    assert r_full["verdict"] == "PASS"
+    assert full_png.is_file() and full_png.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+
+
+def test_pack_auto_brim_functional_mode_and_pause_layers(tmp_path: Path) -> None:
+    # 160x160mm slab (25,600 mm2 > 20,000 PLA limit) triggers geometry-driven outer brim automatically
+    big_slab = _make_box_stl(tmp_path / "big_slab.stl", 160.0, 160.0, 6.0, z0=0.0)
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(
+        json.dumps(
+            {
+                "preset": "0.20mm Standard @BBL P2S",
+                "mode": "functional",
+                "pause_z": [3.6],
+                "objects": [
+                    {
+                        "name": "BigPlate",
+                        "extruder": 1,
+                        "transform": "1 0 0 0 1 0 0 0 1 110.0 110.0 0.0",
+                        "parts": [{"name": "BigPlate", "source": str(big_slab), "extruder": 1}],
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    out_3mf = tmp_path / "functional_brim.3mf"
+    res = bambu_3mf_pack.pack_from_manifest(manifest, out_3mf)
+    assert res["verdict"] == "PROCEED"
+    assert res["mode"] == "functional"
+    assert res["auto_brim_applied"] is True
+    assert res["pause_layers"] == [{"z_mm": 3.6, "layer": 18}]
+
+    with zipfile.ZipFile(out_3mf, "r") as zf:
+        proj = json.loads(zf.read("Metadata/project_settings.config").decode("utf-8"))
+        assert proj["sparse_infill_pattern"] == "gyroid"
+        assert proj["sparse_infill_density"] == "10%"
+        assert proj["wall_loops"] == "3"
+        assert proj["brim_type"] == "outer_only"
+        assert proj["brim_width"] == "5"
+        pause_xml = zf.read("Metadata/custom_gcode_per_layer.xml").decode("utf-8")
+        assert "M400 U1" in pause_xml
+        assert 'top_z="3.600"' in pause_xml
+
+
+def test_measurements_provenance_lookup_and_empirical_history(tmp_path: Path) -> None:
+    m3 = bambu_measurements.lookup_spec("fastener", "M3")
+    assert m3["spec"]["clearance_medium_mm"] == 3.4
+    assert m3["spec"]["nut_across_flats_mm"] == 5.5
+
+    snug = bambu_measurements.lookup_spec("fit", "snug")
+    assert snug["spec"]["extra_mm"] == 0.2
+
+    mx = bambu_measurements.lookup_spec("hardware", "cherry_mx")
+    assert mx["spec"]["cutout_x_mm"] == 14.1
+
+    ledger = tmp_path / "measurements.json"
+    history = tmp_path / "tolerance_history.json"
+
+    with pytest.raises(KeyError, match="Unknown measurement"):
+        bambu_measurements.get_measurement(ledger, "peg_gap")
+
+    rec = bambu_measurements.record_measurement(
+        ledger, "peg_gap", 0.2, "snug fit table, not printed yet", provisional=True
+    )
+    assert rec["provisional"] is True
+
+    cfm = bambu_measurements.confirm_measurement(
+        ledger, "peg_gap", 0.3, printer="P2S", material="pla", nozzle_mm=0.4, history_path=history
+    )
+    assert cfm["measurement"]["provisional"] is False
+    assert cfm["measurement"]["value_mm"] == 0.3
+
+    sug = bambu_measurements.suggest_clearance(0.2, printer="P2S", material="pla", nozzle_mm=0.4, history_path=history)
+    assert sug["found"] is True
+    assert sug["suggested_mm"] == 0.3
+
+
+def test_fit_test_coupons_are_watertight_and_pass_cad_preview(tmp_path: Path) -> None:
+    for kind, nom in (("bore", 6.0), ("slot", 14.1), ("peg", 6.0)):
+        stl = tmp_path / f"coupon_{kind}.stl"
+        res = bambu_fit_test.generate_fit_test_stl(stl, kind=kind, nominal_mm=nom)
+        assert len(res["steps"]) == 5
+        assert Path(res["manifest_path"]).is_file()
+        ins = bambu_cad_preview.inspect_cad(stl, render_png=False, receipt_path=tmp_path / f"rcpt_{kind}.json")
+        assert ins["verdict"] == "PASS", ins
+        assert ins["objects"][0]["is_watertight"] is True
+        assert ins["objects"][0]["open_edges"] == 0
+        assert ins["objects"][0]["non_manifold_edges"] == 0
+        assert ins["findings"] == [], ins["findings"]
+
+        # Verify consistent outward orientation (every directed half-edge appears exactly once, zero flipped facets)
+        verts, faces = bambu_cad_preview._parse_stl(stl)
+        _, wfaces = bambu_cad_preview._weld_vertices(verts, faces, decimals=4)
+        directed: dict = {}
+        for a, b, c in wfaces:
+            for u, v in ((a, b), (b, c), (c, a)):
+                directed[(u, v)] = directed.get((u, v), 0) + 1
+        assert all(cnt == 1 for cnt in directed.values()), f"{kind} coupon has flipped facets"
+
+    # Fine 0.05mm step produces 5 distinct labels without clipping
+    fine = bambu_fit_test.generate_fit_test_stl(
+        tmp_path / "fine.stl", kind="bore", nominal_mm=6.0, start_clearance=0.2, step_mm=0.05
+    )
+    assert len({s["label"] for s in fine["steps"]}) == 5
+
+
+def test_clip_triangle_preserves_winding_for_all_vertex_rotations() -> None:
+    # Triangle in XY with +Z normal: (0,0,0), (10,0,0), (0,10,0); clip x <= 4 across all 3 cyclic rotations
+    base = ((0.0, 0.0, 0.0), (10.0, 0.0, 0.0), (0.0, 10.0, 0.0))
+    for rot in range(3):
+        t = (base[rot], base[(rot + 1) % 3], base[(rot + 2) % 3])
+        clipped = bambu_cad_preview._clip_triangle_plane(t[0], t[1], t[2], axis_idx=0, cut_pos=4.0)
+        assert clipped
+        for a, b, c in clipped:
+            nz = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+            assert nz > 0.0, f"Flipped winding on rotation {rot}: {a}, {b}, {c}"
+
+
+def test_viewer_http_endpoints_and_parametric_rebuild(tmp_path: Path) -> None:
+    import threading
+    import urllib.request
+
+    part_script = tmp_path / "param_box.py"
+    part_script.write_text(
+        "from pathlib import Path\n"
+        "from typing import Literal\n"
+        "def build(out_path: Path, width: float = 20.0, count: int = 2, style: Literal['a', 'b'] = 'a', hollow: bool = False):\n"
+        "    hx = width / 2.0\n"
+        "    v = [(-hx,-10,0),(hx,-10,0),(hx,10,0),(-hx,10,0),(-hx,-10,10),(hx,-10,10),(hx,10,10),(-hx,10,10)]\n"
+        "    tris = [(0,2,1),(0,3,2),(4,5,6),(4,6,7),(0,1,5),(0,5,4),(2,3,7),(2,7,6),(0,4,7),(0,7,3),(1,2,6),(1,6,5)]\n"
+        "    lines = ['solid b']\n"
+        "    for a,b,c in tris:\n"
+        "        lines += ['facet normal 0 0 1', 'outer loop'] + [f'vertex {v[i][0]} {v[i][1]} {v[i][2]}' for i in (a,b,c)] + ['endloop', 'endfacet']\n"
+        "    lines.append('endsolid b')\n"
+        "    out_path.write_text('\\n'.join(lines) + '\\n', encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+
+    schema = bambu_viewer.extract_parametric_schema(part_script)
+    kinds = {p["name"]: p["kind"] for p in schema}
+    assert kinds == {"width": "float", "count": "int", "style": "choice", "hollow": "bool"}
+
+    state = bambu_viewer.build_viewer_state(model_path=None, script_path=part_script)
+    server = bambu_viewer.make_viewer_server(state, host="127.0.0.1", port=0)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        html_body = urllib.request.urlopen(f"http://127.0.0.1:{port}/").read().decode("utf-8")
+        assert "Panda Panda Panda" in html_body
+        scene_data = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{port}/api/scene").read().decode("utf-8"))
+        assert scene_data["mesh"]["triangle_count"] == 12
+        assert scene_data["mesh"]["bounds_max"][0] == pytest.approx(10.0)
+
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/rebuild",
+            data=json.dumps({"width": 36.0}).encode("utf-8"),
+            headers={"Content-Type": "application/json", "X-PPP-Token": state["csrf_token"]},
+            method="POST",
+        )
+        rebuilt = json.loads(urllib.request.urlopen(req).read().decode("utf-8"))
+        assert rebuilt["mesh"]["bounds_max"][0] == pytest.approx(18.0)
+
+        # Missing CSRF token -> 403
+        import urllib.error
+
+        bad_req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/rebuild",
+            data=json.dumps({"width": 36.0}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc_info:
+            urllib.request.urlopen(bad_req)
+        assert exc_info.value.code == 403
+
+        # Unknown kwarg -> 400
+        bad_kw = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/rebuild",
+            data=json.dumps({"out_path": "/tmp/evil.stl"}).encode("utf-8"),
+            headers={"Content-Type": "application/json", "X-PPP-Token": state["csrf_token"]},
+            method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc_info2:
+            urllib.request.urlopen(bad_kw)
+        assert exc_info2.value.code == 400
+    finally:
+        server.shutdown()
+        server.server_close()
+        if state.get("_tmp_dir") is not None:
+            state["_tmp_dir"].cleanup()

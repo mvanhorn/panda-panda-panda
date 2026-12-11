@@ -15,6 +15,9 @@ SCRIPTS = [
     REPO_ROOT / "scripts" / "bambu_3mf_pack.py",
     REPO_ROOT / "scripts" / "bambu_cad_preview.py",
     REPO_ROOT / "scripts" / "bambu_slice_gate.py",
+    REPO_ROOT / "scripts" / "bambu_measurements.py",
+    REPO_ROOT / "scripts" / "bambu_fit_test.py",
+    REPO_ROOT / "scripts" / "bambu_viewer.py",
 ]
 
 

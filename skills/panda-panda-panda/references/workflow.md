@@ -11,7 +11,7 @@ python3 "$SCRIPTS_ROOT/bambu_preflight.py" doctor
 ```
 
 - `verdict == "OK"` means `bambu` CLI, Bambu Studio CLI, and `cua-driver` are all present.
-- All four `bambu_*.py` gate scripts run on pure Python 3.9+ stdlib with zero pip dependencies.
+- All seven `bambu_*.py` core scripts (`preflight`, `3mf_pack`, `cad_preview`, `slice_gate`, `measurements`, `fit_test`, `viewer`) run on pure Python 3.9+ stdlib with zero pip dependencies.
 
 ## 2. `status` — Live printer and AMS discovery
 
@@ -38,9 +38,13 @@ Check `state`, `print_error`, and each entry in `ams_slots[]`: `label`, `hex`, `
 ## 4. `build` — HueForge oil painting or CAD/mesh authoring
 
 1. Read `references/design-and-cad-rules.md`.
-2. Default to **HueForge (`0.08 mm` continuous impasto heightfield)** for detailed portraits, animals, scenes, plaques, and mezuzah art.
-3. For 3D sculpted builds, enforce >= 70 mm height for detailed characters, `<= 0.12 mm` (or upright orientation) for curved faces/eyes/beaks, `>= 1.6 mm` solid white core backing, `<= 45 deg` zero-support bas-relief lofting, >= 0.60 mm flexi joints, flat-printed thin props, and non-coplanar boolean offsets.
-4. Inspect drafts with `bambu_cad_preview.py inspect` and view the rendered turnaround PNG before packing.
+2. For functional/mating parts, record real caliper dimensions in `measurements.json` via `bambu_measurements.py record` (and check prior empirical clearances with `bambu_measurements.py suggest`). When a multi-hour housing has an untested fit, generate a fast 5-step labeled tolerance coupon first:
+   ```bash
+   python3 "$SCRIPTS_ROOT/bambu_fit_test.py" --kind bore --nominal-mm 6.0 --start-clearance 0.2 --output "$PPP_RUN_DIR/fit_coupon.stl"
+   ```
+3. Default to **HueForge (`0.08 mm` continuous impasto heightfield)** for detailed portraits, animals, scenes, plaques, and mezuzah art. For mechanical parts, reuse `cad_lib/` (`counterbore`, `nut_pocket`, `horizontal_hole`, `magnet_pocket`, `keyhole_hanger`, `mx_switch_cutout`, `snap_arm`, `corbel`, `grille_cutout`, `render_text_solid`, `apply_color_region`).
+4. For 3D sculpted builds, enforce >= 70 mm height for detailed characters, `<= 0.12 mm` (or upright orientation) for curved faces/eyes/beaks, `>= 1.6 mm` solid white core backing, `<= 45 deg` zero-support bas-relief lofting, >= 0.60 mm flexi joints, flat-printed thin props, and non-coplanar boolean offsets.
+5. Inspect drafts with `bambu_cad_preview.py inspect` (using `--views operator` or `--cut z=...` for cavities/joints), or open the interactive offline viewer with `bambu_viewer.py serve --input "$MODEL" --open`.
 
 ## 5. `pack` — Assemble, remap, and audit `.3mf`
 
@@ -49,7 +53,8 @@ set -euo pipefail
 SCRIPTS_ROOT="${PPP_SCRIPTS_DIR:-${PPP_HOME:-$HOME/.panda-panda-panda}/scripts}"
 python3 "$SCRIPTS_ROOT/bambu_3mf_pack.py" pack \
   --manifest "${PLATE_MANIFEST:?Set PLATE_MANIFEST JSON path}" \
-  --output "${PACKED_3MF:?Set PACKED_3MF output path}"
+  --output "${PACKED_3MF:?Set PACKED_3MF output path}" \
+  --mode "${PACK_MODE:-art}"
 
 python3 "$SCRIPTS_ROOT/bambu_3mf_pack.py" audit --input "$PACKED_3MF"
 ```
