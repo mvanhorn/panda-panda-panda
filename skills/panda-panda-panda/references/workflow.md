@@ -131,11 +131,13 @@ Follow `references/troubleshooting.md` for AMS overloads (`0700-8006`/`8007`/`80
    - Use pure image generation + `ffmpeg` only (no paid video APIs, no Blender).
    - Plan gravity-clamped tabletop orientations from `stopmotion_plan.orientation_guidance`: lay hollow shells flat on a solid back/side face (with any overhanging lip off a cutting mat edge), and prop angled gable/bevel slopes level (~43-45 deg) against a hardcover book so glued panels drop straight down with zero sliding.
    - Follow `stopmotion_plan.glue_rules`: unless the manifest disables glue (`"glue": false`), show small spaced 2 mm gel CA dots every ~10 mm centered on narrow PLA rims (never continuous flood lines that squeeze out and leave white CA bloom on dark PLA), 2-3 pinhead micro-dots on visible peak seams, and zero glue on moving/flexi/snap-fit parts.
-   - Render CAD angle references with `bambu_cad_preview.py inspect`, then generate pixel-locked real-life studio photo waves (consistent workbench, daylight, camera angle, and props) following `stopmotion_plan.shot_template`:
+   - Render CAD angle references with `bambu_cad_preview.py inspect`, then generate pixel-locked real-life studio photo waves (consistent workbench, daylight, camera angle, and props) following every entry in `stopmotion_plan.shot_template` (in order):
+     - Any `pause_insert` shots for mid-print `--pause-z` hardware drops (e.g. magnets or nuts) before bed removal
      - `parts_flatlay` (1-2 locked frames showing every printed part in real AMS colors)
+     - Any `prep_disconnect` shots for tree supports, stabilizer fins, outer brims, or sacrificial bridges that must be removed cleanly before assembly
      - Per glued assembly step: `glue_sweep` (4-6 locked frames showing dots appearing progressively) + `piece_drop` (4-5 locked frames: high entry, mid drop, 8 mm hover, 3 mm kiss, seated 20 s press)
      - Physical `hand_transition` frames between tabletop orientations (lifting/tilting/standing upright)
-     - `finished_hero` + dry-fit or flexi wiggle check
+     - Any `flexi_loosen` shots plus `finished_hero`
      - Keep parallel image-generation batches to 4-6 calls per wave to avoid transient API capacity spikes.
    - Compile the storyboard JSON into a 24fps H.264 MP4 (and optional companion GIF for sharing/READMEs):
      ```bash
@@ -144,16 +146,22 @@ Follow `references/troubleshooting.md` for AMS overloads (`0700-8006`/`8007`/`80
        --output "$PPP_RUN_DIR/assembly_guide.mp4" \
        --out-gif "$PPP_RUN_DIR/assembly_guide.gif"
      ```
-   - Feed the returned `chapters` and `stopmotion_plan.glue_rules.tips` into `guide_bundle.json` (with `"video": "$PPP_RUN_DIR/assembly_guide.mp4"` or mixed `tabs[]` if combining with a disconnect GIF) and wrap into T3-native HTML with `--embed-base64`:
+   - Feed the returned `chapters` and `stopmotion_plan.glue_rules.tips` into `guide_bundle.json` (with `"video": "$PPP_RUN_DIR/assembly_guide.mp4"`, or mixed `tabs[]` when also adding a dedicated companion disconnect GIF for `companion_disconnect_tab == true`) and wrap into T3-native HTML with `--embed-base64`:
      ```bash
      python3 "$SCRIPTS_ROOT/bambu_guide.py" render-html \
        --spec "$PPP_RUN_DIR/guide_bundle.json" \
        --out-html "$PPP_RUN_DIR/guide.html" \
        --embed-base64
      ```
-3. Single-image studio GIF mode (disconnect-only supports/fins/brims or pause-only prints):
-   - Generate a clean dark-backdrop studio render using `studio_prompts.disconnect` or `studio_prompts.assembly` from `inspect-steps`.
-   - Animate into a 24fps looping HD GIF:
+3. Single-image studio GIF mode (match `recommended_mode` to the exact `animate-studio --mode` preset):
+   - For pause-only hardware-insert prints (`recommended_mode == "exploded_studio_gif"`): generate the studio render from `studio_prompts.assembly` and animate with `--mode exploded-assembly`:
+     ```bash
+     python3 "$SCRIPTS_ROOT/bambu_guide.py" animate-studio \
+       --image "$PPP_RUN_DIR/studio_exploded.jpg" \
+       --mode exploded-assembly \
+       --output "$PPP_RUN_DIR/pause_insert_guide.gif"
+     ```
+   - For disconnect-only prints (`recommended_mode == "disconnect_studio_gif"`, covering supports, stabilizer fins, brims, flexi joints, or sacrificial bridges): generate the studio render from `studio_prompts.disconnect` and animate with `--mode disconnect-supports`:
      ```bash
      python3 "$SCRIPTS_ROOT/bambu_guide.py" animate-studio \
        --image "$PPP_RUN_DIR/studio_disconnect.jpg" \

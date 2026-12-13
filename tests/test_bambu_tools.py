@@ -1725,7 +1725,37 @@ def test_guide_inspect_steps_stopmotion_plan_and_dry_glue(tmp_path: Path) -> Non
     assert len(glue_sweeps) == 1
     assert "roof" in glue_sweeps[0]["description"].lower()
 
-    # 5. Reachable modes for pause-only and disconnect-only prints
+    # 5. Mixed plate (multi-part + pause_z + supports + brim + flexi) must include every step in shot_template
+    m_full = tmp_path / "full_mixed.json"
+    m_full.write_text(
+        json.dumps({
+            "preset": "0.20mm Standard @BBL P2S",
+            "flexi_joint": True,
+            "project_overrides": {"enable_support": "1", "brim_type": "outer_only"},
+            "objects": [
+                {"name": "Shell", "xy_center": [90.0, 128.0], "parts": [{"source": str(box_stl), "extruder": 4}]},
+                {"name": "Roof", "xy_center": [170.0, 128.0], "parts": [{"source": str(roof_stl), "extruder": 3}]},
+            ],
+        }),
+        encoding="utf-8",
+    )
+    full_3mf = tmp_path / "full_mixed.3mf"
+    bambu_3mf_pack.pack_from_manifest(m_full, full_3mf, pause_z=[6.4], auto_brim=False)
+    res_full = bambu_guide.inspect_steps(full_3mf, manifest_path=m_full)
+    full_plan = res_full["stopmotion_plan"]
+    assert full_plan["companion_disconnect_tab"] is True
+    full_kinds = [s["kind"] for s in full_plan["shot_template"]]
+    assert full_kinds[0] == "pause_insert"
+    assert "flatlay" in full_kinds
+    assert "prep_disconnect" in full_kinds
+    prep_step_kinds = {s.get("step_kind") for s in full_plan["shot_template"] if s["kind"] == "prep_disconnect"}
+    assert {"disconnect_supports", "disconnect_brim"} <= prep_step_kinds
+    assert "glue_sweep" in full_kinds
+    assert "piece_drop" in full_kinds
+    assert "flexi_loosen" in full_kinds
+    assert full_kinds[-1] == "finished_hero"
+
+    # 6. Reachable modes for pause-only and disconnect-only prints
     pause_3mf = tmp_path / "pause_only.3mf"
     bambu_3mf_pack.pack_from_manifest(m_plain, pause_3mf, pause_z=[5.0], auto_brim=False)
     res_pause = bambu_guide.inspect_steps(pause_3mf)

@@ -390,26 +390,58 @@ def inspect_steps(input_path: Path, manifest_path: Optional[Path] = None) -> Dic
                 "tips": glue_tips,
             }
 
-        shot_template: List[Dict[str, Any]] = [
-            {
-                "id": "parts_flatlay",
-                "kind": "flatlay",
-                "frames": 1,
-                "description": f"Overhead 3/4 real-life studio photo on a clean light-oak workbench showing all printed matte PLA pieces ({parts_desc}) in {palette_desc}" + (" beside a capped Loctite Ultra Gel bottle." if has_glued_steps else "."),
-            }
+        pause_steps_list = [s for s in steps if s.get("kind") == "pause_insert"]
+        prep_steps_list = [
+            s for s in steps
+            if s.get("kind") in ("disconnect_supports", "disconnect_brim", "punch_bridge")
         ]
+        flexi_steps_list = [s for s in steps if s.get("kind") == "disconnect_flexi"]
+
+        shot_template: List[Dict[str, Any]] = []
+        for p_idx, p_step in enumerate(pause_steps_list, start=1):
+            p_title = str(p_step.get("title") or f"Mid-print pause {p_idx}")
+            p_do = str(p_step.get("do") or "Drop hardware flush into the open pocket before resuming.")
+            shot_template.append({
+                "id": f"pause_insert_{p_idx}",
+                "kind": "pause_insert",
+                "step_kind": "pause_insert",
+                "frames": 3,
+                "description": f"Mid-print build-plate locked-camera sequence (open pocket -> dropping hardware flush -> confirming below top layer before Resume) for: {p_title}. {p_do}",
+            })
+
+        shot_template.append({
+            "id": "parts_flatlay",
+            "kind": "flatlay",
+            "frames": 1,
+            "description": f"Overhead 3/4 real-life studio photo on a clean light-oak workbench showing all printed matte PLA pieces ({parts_desc}) in {palette_desc}" + (" beside a capped Loctite Ultra Gel bottle." if has_glued_steps else "."),
+        })
+
+        for r_idx, r_step in enumerate(prep_steps_list, start=1):
+            r_kind = str(r_step.get("kind") or "disconnect")
+            r_title = str(r_step.get("title") or f"Post-print cleanup {r_idx}")
+            r_do = str(r_step.get("do") or "Peel or fold removable material cleanly away from the part.")
+            shot_template.append({
+                "id": f"prep_{r_kind}_{r_idx}",
+                "kind": "prep_disconnect",
+                "step_kind": r_kind,
+                "frames": 3,
+                "description": f"Locked-camera pre-assembly cleanup sequence (gripping body steady -> folding/peeling removable material outward -> clean mating edge) for: {r_title}. {r_do}",
+            })
+
         for s_idx, a_step in enumerate(assembly_steps_list, start=1):
             step_title = str(a_step.get("title") or f"Step {s_idx}")
             if a_step.get("glue"):
                 shot_template.append({
                     "id": f"step_{s_idx}_glue_sweep",
                     "kind": "glue_sweep",
+                    "step_kind": "assembly",
                     "frames": 5,
                     "description": f"Locked-camera 4 to 6 frame sweep showing a real hand applying tiny 2 mm spaced gel dots (~10 mm apart, centered) for: {step_title}.",
                 })
             shot_template.append({
                 "id": f"step_{s_idx}_piece_drop",
                 "kind": "piece_drop",
+                "step_kind": "assembly",
                 "frames": 5,
                 "description": f"Locked-camera 4 to 5 frame gravity-clamped drop (high entry -> mid -> 8 mm -> 3 mm kiss -> seated flush press-and-hold 20s) for: {step_title}.",
             })
@@ -420,6 +452,18 @@ def inspect_steps(input_path: Path, manifest_path: Optional[Path] = None) -> Dic
                     "frames": 1,
                     "description": f"Real hands re-orienting or propping the assembly on the workbench between Step {s_idx} and Step {s_idx + 1}.",
                 })
+
+        for f_idx, f_step in enumerate(flexi_steps_list, start=1):
+            f_title = str(f_step.get("title") or f"Loosen flexi joints {f_idx}")
+            f_do = str(f_step.get("do") or "Crack each articulated link gently along the hinge axis once cool.")
+            shot_template.append({
+                "id": f"flexi_loosen_{f_idx}",
+                "kind": "flexi_loosen",
+                "step_kind": "disconnect_flexi",
+                "frames": 3,
+                "description": f"Locked-camera fingertip wiggle sequence (dry, zero glue) for: {f_title}. {f_do}",
+            })
+
         shot_template.append({
             "id": "finished_hero",
             "kind": "finished_hero",
@@ -431,6 +475,7 @@ def inspect_steps(input_path: Path, manifest_path: Optional[Path] = None) -> Dic
             "recommended_mode": recommended_mode,
             "target_fps": 24,
             "motion_photo_fps": "4-6 real locked-camera photos per second during sweeps and drops",
+            "companion_disconnect_tab": bool(prep_steps_list or flexi_steps_list),
             "orientation_guidance": [
                 "Lay hollow shells flat on a solid back or side wall so open mating edges face straight up and gravity clamps the piece down.",
                 "If a base rim overhangs the back wall, hang that lip off the edge of a cutting mat or book so the shell sits level.",
