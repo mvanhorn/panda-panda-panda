@@ -361,3 +361,91 @@ def test_greptile_regressions_slug_id_material_isolation_unassigned_and_empty_ba
     assert plan_e["swap_count"] == 1
     assert plan_e["swaps"][0]["slot"] == "A2"
     assert plan_e["swaps"][0]["unload"] is None
+
+
+def test_low_spool_tracking_reorder_list_and_log_usage_from_3mf(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import zipfile
+
+    inv = tmp_path / "low_inv.json"
+    # Jade White: qty 2, active 150g + 1000g backup = 1150g total -> ok (NOT low!)
+    rc, _ = _run_cli(["add", "--file", str(inv), "--code", "10100", "--qty", "2", "--remain-grams", "150"], capsys)
+    assert rc == 0
+    # Red: qty 1, 180g -> low (<= 200g)
+    rc, _ = _run_cli(["add", "--file", str(inv), "--code", "10200", "--qty", "1", "--remain-grams", "180"], capsys)
+    assert rc == 0
+    # Blue: qty 1, 65g -> critical (<= 100g), AND already has an ordered replacement
+    rc, _ = _run_cli(["add", "--file", str(inv), "--code", "10601", "--qty", "1", "--remain-grams", "65"], capsys)
+    assert rc == 0
+    rc, _ = _run_cli(
+        ["add", "--file", str(inv), "--id", "blue_reorder", "--code", "10601", "--status", "ordered", "--arrives", "2026-12-20"],
+        capsys,
+    )
+    assert rc == 0
+    # Bambu Green: qty 1, unknown remain_grams -> unknown bucket
+    rc, _ = _run_cli(["add", "--file", str(inv), "--code", "10501", "--qty", "1"], capsys)
+    assert rc == 0
+
+    rc, low_res = _run_cli(["low", "--file", str(inv)], capsys)
+    assert rc == 0
+    assert low_res["counts"]["ok"] == 1
+    assert low_res["healthy_spools"][0]["id"] == "bambu_10100"
+    assert low_res["healthy_spools"][0]["total_remain_grams"] == 1150.0
+    assert [s["id"] for s in low_res["low_spools"]] == ["bambu_10200"]
+    assert [s["id"] for s in low_res["critical_spools"]] == ["bambu_10601"]
+    assert [s["id"] for s in low_res["unknown_spools"]] == ["bambu_10501"]
+    # Blue is already ordered so reorder_list only asks to buy Red!
+    assert [s["id"] for s in low_res["reorder_list"]] == ["bambu_10200"]
+    assert low_res["already_ordered_low_ids"] == ["bambu_10601"]
+
+    # Manual log-usage rolls over qty=2 Jade White cleanly when active spool drops past 0
+    rc, u1 = _run_cli(["log-usage", "--file", str(inv), "--id", "10100", "--grams", "200"], capsys)
+    assert rc == 0
+    assert u1["deducted"][0]["before_total_grams"] == 1150.0
+    assert u1["deducted"][0]["after_total_grams"] == 950.0
+    assert u1["deducted"][0]["qty"] == 1
+    assert u1["deducted"][0]["remain_grams"] == 950.0
+
+    # Manual log-usage on unknown spool fails cleanly without --assume-full, succeeds with --assume-full
+    rc_err, _ = _run_cli(["log-usage", "--file", str(inv), "--id", "10501", "--grams", "50"], capsys)
+    assert rc_err == 2
+    rc_ok, u2 = _run_cli(["log-usage", "--file", str(inv), "--id", "10501", "--grams", "850", "--assume-full"], capsys)
+    assert rc_ok == 0
+    assert u2["deducted"][0]["after_total_grams"] == 150.0
+    assert u2["deducted"][0]["level"] == "low"
+    assert "bambu_10501" in u2["low_spool_ids"]
+
+    # Automatic log-usage from a sliced .gcode.3mf deducts matching spools and marks empty at 0g
+    sliced = tmp_path / "plate.gcode.3mf"
+    with zipfile.ZipFile(sliced, "w") as zf:
+        zf.writestr(
+            "Metadata/slice_info.config",
+            (
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                "<config><plate>"
+                '<filament id="1" type="PLA" color="#C12E1F" used_g="185.0"/>'
+                '<filament id="2" type="PLA" color="#00AE42" used_g="40.0"/>'
+                "</plate></config>"
+            ),
+        )
+    # Dry-run previews without saving
+    rc_dry, dry_res = _run_cli(["log-usage", "--file", str(inv), "--from-3mf", str(sliced), "--dry-run"], capsys)
+    assert rc_dry == 0 and dry_res["dry_run"] is True
+    assert len(dry_res["deducted"]) == 2
+    assert dry_res["deducted"][0]["status"] == "empty"
+    # Confirm inventory unchanged after dry-run
+    rc_chk, chk = _run_cli(["low", "--file", str(inv)], capsys)
+    assert rc_chk == 0 and any(s["id"] == "bambu_10200" and s["total_remain_grams"] == 180.0 for s in chk["low_spools"])
+
+    # Real run persists empty Red and 110g Bambu Green
+    rc_real, real_res = _run_cli(["log-usage", "--file", str(inv), "--from-3mf", str(sliced)], capsys)
+    assert rc_real == 0
+    by_id = {d["spool_id"]: d for d in real_res["deducted"]}
+    assert by_id["bambu_10200"]["status"] == "empty"
+    assert by_id["bambu_10200"]["after_total_grams"] == 0.0
+    assert by_id["bambu_10501"]["after_total_grams"] == 110.0
+
+    # Invalid threshold (critical > low) fails cleanly
+    rc_bad, _ = _run_cli(["low", "--file", str(inv), "--low-grams", "50", "--critical-grams", "100"], capsys)
+    assert rc_bad == 2
