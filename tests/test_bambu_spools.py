@@ -552,3 +552,219 @@ def test_greptile_low_spool_and_usage_regressions(
     assert [s["id"] for s in low_u["critical_spools"]] == ["bambu_10601"]
     assert low_u["critical_spools"][0]["total_remain_grams"] == 50.0
     assert [r["id"] for r in low_u["reorder_list"]] == ["bambu_10601"]
+
+
+def test_bay_intelligence_phantom_guard_pinning_memory_recovery_and_alerts(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import zipfile
+
+    inv = tmp_path / "bay_intel_inv.json"
+    # Own White, Red, Blue, and Pumpkin Orange (NO Cocoa Brown!)
+    for code in ("10100", "10200", "10601", "10301"):
+        rc, _ = _run_cli(["add", "--file", str(inv), "--code", code, "--qty", "1"], capsys)
+        assert rc == 0
+
+    # 1. Initial RFID sync remembers Blue's physical RFID UUID in A3
+    ams_rfid = _write_ams_status(
+        tmp_path / "ams_rfid.json",
+        [
+            {"slot": 1, "label": "A1", "present": True, "hex": "#FFFFFF", "type": "PLA", "sub_brand": "PLA Basic", "rfid_verified": True, "rfid_uuid": "B81E857C", "remain_grams": 700.0, "remain_unknown": False},
+            {"slot": 2, "label": "A2", "present": True, "hex": "#C12E1F", "type": "PLA", "sub_brand": "PLA Basic", "rfid_verified": True, "rfid_uuid": "F91D1B9F", "remain_grams": 950.0, "remain_unknown": False},
+            {"slot": 3, "label": "A3", "present": True, "hex": "#0A2989", "type": "PLA", "sub_brand": "PLA Basic", "rfid_verified": True, "rfid_uuid": "0DED50A1", "remain_grams": 800.0, "remain_unknown": False},
+            {"slot": 4, "label": "A4", "present": True, "hex": "#6F5034", "type": "PLA", "sub_brand": "", "rfid_verified": False, "rfid_uuid": None, "slot_assignment_source": "manual", "remain_grams": None, "remain_unknown": True},
+        ],
+    )
+    rc, sync1 = _run_cli(["sync-ams", "--file", str(inv), "--ams-status", str(ams_rfid)], capsys)
+    assert rc == 0
+    # Phantom-spool guard: unverified manual #6F5034 (Cocoa Brown) is NOT auto-added!
+    assert sync1["added_ids"] == []
+    assert sync1["skipped_unverified_manual_slots"] == 1
+    assert any(d["code"] == "unverified_manual_bay" and d["slot"] == "A4" for d in sync1["bay_diagnostics"])
+    saved1 = json.loads(inv.read_text(encoding="utf-8"))
+    assert all(sp["id"] != "bambu_10801" for sp in saved1["spools"])
+
+    # 2. Pin A4 -> Pumpkin Orange (bambu_10301); overrides touchscreen #6F5034 everywhere (inventory, palette, plan-swaps, log-usage, alerts)
+    rc, pin_res = _run_cli(
+        ["pin-slot", "--file", str(inv), "--slot", "A4", "--id", "10301", "--notes", "Touchscreen shows brown #6F5034"],
+        capsys,
+    )
+    assert rc == 0 and pin_res["spool_id"] == "bambu_10301"
+
+    rc, inv_pin = _run_cli(["inventory", "--file", str(inv), "--ams-status", str(ams_rfid)], capsys)
+    assert rc == 0
+    a4_view = next(s for s in inv_pin["loaded_slots"] if s["label"] == "A4")
+    assert a4_view["spool_id"] == "bambu_10301"
+    assert a4_view["resolution_source"] == "pinned"
+    assert a4_view["ams_color_mismatch"] is True
+    assert a4_view["reported_hex"] == "#6F5034"
+
+    # plan-swaps sees Pumpkin Orange ALREADY loaded in A4 -> 0 swaps!
+    rc, plan_pin = _run_cli(
+        ["plan-swaps", "--file", str(inv), "--ams-status", str(ams_rfid), "--colors", "Jade White,Red,Blue,Pumpkin Orange"],
+        capsys,
+    )
+    assert rc == 0
+    assert plan_pin["ready_without_swaps"] is True
+    assert plan_pin["swap_count"] == 0
+
+    # log-usage --from-3mf resolves slicer Orange (#FF6A13) on slot 4 to pinned Pumpkin Orange (#FF9016) cleanly, with --job-key idempotency
+    orange_3mf = tmp_path / "doghouse.gcode.3mf"
+    with zipfile.ZipFile(orange_3mf, "w") as zf:
+        zf.writestr(
+            "Metadata/slice_info.config",
+            '<?xml version="1.0"?><config><plate><filament id="4" type="PLA" color="#FF6A13" used_g="40.5"/></plate></config>',
+        )
+    rc, use1 = _run_cli(
+        ["log-usage", "--file", str(inv), "--from-3mf", str(orange_3mf), "--ams-status", str(ams_rfid), "--assume-full", "--job-key", "job_doghouse_1"],
+        capsys,
+    )
+    assert rc == 0 and len(use1["deducted"]) == 1
+    assert use1["deducted"][0]["spool_id"] == "bambu_10301"
+    assert use1["deducted"][0]["after_total_grams"] == 959.5
+    # Re-running with the same --job-key is idempotent (no double deduction)
+    rc, use2 = _run_cli(
+        ["log-usage", "--file", str(inv), "--from-3mf", str(orange_3mf), "--ams-status", str(ams_rfid), "--assume-full", "--job-key", "job_doghouse_1"],
+        capsys,
+    )
+    assert rc == 0 and use2["already_logged"] is True and use2["deducted"] == []
+
+    # 3. A3 drops off rollers (needs_manual_assignment=True) -> bay memory recovers Blue & increments dropout count (debounced!)
+    ams_drop = _write_ams_status(
+        tmp_path / "ams_drop.json",
+        [
+            {"slot": 1, "label": "A1", "present": True, "hex": "#FFFFFF", "type": "PLA", "sub_brand": "PLA Basic", "rfid_verified": True, "rfid_uuid": "B81E857C", "remain_grams": 690.0, "remain_unknown": False},
+            {"slot": 2, "label": "A2", "present": True, "hex": "#C12E1F", "type": "PLA", "sub_brand": "PLA Basic", "rfid_verified": True, "rfid_uuid": "F91D1B9F", "remain_grams": 950.0, "remain_unknown": False},
+            {"slot": 3, "label": "A3", "present": True, "hex": "#000000", "type": "", "sub_brand": "", "state": 9, "rfid_verified": False, "needs_manual_assignment": True},
+            {"slot": 4, "label": "A4", "present": True, "hex": "#6F5034", "type": "PLA", "sub_brand": "", "rfid_verified": False, "slot_assignment_source": "manual", "remain_grams": None, "remain_unknown": True},
+        ],
+    )
+    rc, sync_d1 = _run_cli(["sync-ams", "--file", str(inv), "--ams-status", str(ams_drop)], capsys)
+    assert rc == 0
+    assert len(sync_d1["dropout_events"]) == 1 and sync_d1["dropout_events"][0]["spool_id"] == "bambu_10601"
+    a3_rec = next(s for s in sync_d1["loaded_slots"] if s["label"] == "A3")
+    assert a3_rec["spool_id"] == "bambu_10601" and a3_rec["resolution_source"] == "bay_memory"
+    # Second sync while STILL dropped must NOT double-count the same incident
+    rc, sync_d2 = _run_cli(["sync-ams", "--file", str(inv), "--ams-status", str(ams_drop)], capsys)
+    assert rc == 0 and sync_d2["dropout_events"] == []
+
+    # 4. Inserting a DIFFERENT verified RFID spool into pinned A4 auto-supersedes the old pin cleanly
+    ams_new_a4 = _write_ams_status(
+        tmp_path / "ams_new_a4.json",
+        [
+            {"slot": 4, "label": "A4", "present": True, "hex": "#FEC600", "type": "PLA", "sub_brand": "PLA Basic", "rfid_verified": True, "rfid_uuid": "E9D2EA21", "remain_grams": 900.0, "remain_unknown": False},
+        ],
+    )
+    rc, sync_sup = _run_cli(["sync-ams", "--file", str(inv), "--ams-status", str(ams_new_a4)], capsys)
+    assert rc == 0
+    assert "bambu_10402" in sync_sup["added_ids"]
+    saved_sup = json.loads(inv.read_text(encoding="utf-8"))
+    assert saved_sup["bay_state"]["A4"]["pinned"] is False
+    assert saved_sup["bay_state"]["A4"]["spool_id"] == "bambu_10402"
+
+    # 5. --trust-manual explicitly allows adding an unknown manual spool when desired
+    ams_third_party = _write_ams_status(
+        tmp_path / "ams_3p.json",
+        [
+            {"slot": 2, "label": "A2", "present": True, "hex": "#4B5320", "type": "PLA", "sub_brand": "", "rfid_verified": False, "slot_assignment_source": "manual", "remain_grams": None, "remain_unknown": True},
+        ],
+    )
+    rc, sync_tm = _run_cli(["sync-ams", "--file", str(inv), "--ams-status", str(ams_third_party), "--trust-manual"], capsys)
+    assert rc == 0 and len(sync_tm["added_ids"]) == 1
+
+
+def test_reconcile_history_dropouts_suspect_low_and_alerts(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import zipfile
+
+    inv = tmp_path / "hist_inv.json"
+    for code in ("10100", "10601", "10402", "10301"):
+        rc, _ = _run_cli(["add", "--file", str(inv), "--code", code, "--qty", "1"], capsys)
+        assert rc == 0
+    _run_cli(["pin-slot", "--file", str(inv), "--slot", "A4", "--id", "10301"], capsys)
+
+    def _raw_snap(ts: str, job: str, trays: List[Dict[str, Any]]) -> Dict[str, Any]:
+        return {
+            "observed_at": ts,
+            "data": json.dumps({
+                "subtask_name": job,
+                "raw": {"ams": {"tray_exist_bits": "f", "ams": [{"id": "0", "tray": trays}]}},
+            }),
+        }
+
+    t_w = {"id": "0", "tray_color": "FFFFFFFF", "tray_type": "PLA", "tray_sub_brands": "PLA Basic", "remain": 80, "state": 11, "tag_uid": "AA11", "tray_uuid": "UUIDW1", "tray_id_name": "A00-W01", "tray_weight": "1000"}
+    t_b_rfid = {"id": "2", "tray_color": "0A2989FF", "tray_type": "PLA", "tray_sub_brands": "PLA Basic", "remain": 88, "state": 11, "tag_uid": "BB22", "tray_uuid": "UUIDB1", "tray_id_name": "A00-B09", "tray_weight": "1000"}
+    t_b_drop = {"id": "2", "tray_color": "", "tray_type": "", "tray_sub_brands": "", "remain": -1, "state": 9, "tag_uid": "0000000000000000", "tray_uuid": "00000000000000000000000000000000", "tray_id_name": "", "tray_weight": "0"}
+    t_b_man = {"id": "2", "tray_color": "0A2989FF", "tray_type": "PLA", "tray_sub_brands": "", "remain": -1, "state": 11, "tag_uid": "0000000000000000", "tray_uuid": "00000000000000000000000000000000", "tray_id_name": "", "tray_weight": "0"}
+    t_y_rfid = {"id": "3", "tray_color": "FEC600FF", "tray_type": "PLA", "tray_sub_brands": "PLA Basic", "remain": 85, "state": 11, "tag_uid": "YY33", "tray_uuid": "UUIDY1", "tray_id_name": "A00-Y02", "tray_weight": "1000"}
+    t_brn_man = {"id": "3", "tray_color": "6F5034FF", "tray_type": "PLA", "tray_sub_brands": "", "remain": -1, "state": 11, "tag_uid": "0000000000000000", "tray_uuid": "00000000000000000000000000000000", "tray_id_name": "", "tray_weight": "0"}
+
+    # Blue drops out 3 distinct times (with consecutive blank polls debounced); A4 switches from Yellow -> manual brown (swap, NOT Yellow dropout!)
+    snaps_payload = {
+        "snapshots": [
+            _raw_snap("2026-12-09T00:00:00Z", "Job1", [t_w, t_b_rfid, t_y_rfid]),
+            _raw_snap("2026-12-09T01:00:00Z", "Job1", [t_w, t_b_drop, t_y_rfid]),
+            _raw_snap("2026-12-09T01:05:00Z", "Job1", [t_w, t_b_drop, t_y_rfid]),
+            _raw_snap("2026-12-09T02:00:00Z", "Job2", [t_w, t_b_rfid, t_y_rfid]),
+            _raw_snap("2026-12-09T03:00:00Z", "Job2", [t_w, t_b_drop, t_y_rfid]),
+            _raw_snap("2026-12-10T00:00:00Z", "Job3", [t_w, t_b_rfid, t_y_rfid]),
+            _raw_snap("2026-12-10T01:00:00Z", "Job3", [t_w, t_b_drop, t_y_rfid]),
+            _raw_snap("2026-12-11T00:00:00Z", "Doghouse_Playset", [t_w, t_b_man, t_brn_man]),
+        ],
+        "jobs": [
+            {"job_key": "j_doghouse", "name": "Doghouse_Playset"},
+        ],
+    }
+    snaps_file = tmp_path / "snaps.json"
+    snaps_file.write_text(json.dumps(snaps_payload), encoding="utf-8")
+
+    # Add a matching .gcode.3mf to verify --scan-3mf-dir + pinned A4 routing
+    scan_dir = tmp_path / "prints"
+    scan_dir.mkdir()
+    with zipfile.ZipFile(scan_dir / "Doghouse_Playset.gcode.3mf", "w") as zf:
+        zf.writestr(
+            "Metadata/slice_info.config",
+            '<?xml version="1.0"?><config><plate>'
+            '<filament id="3" type="PLA" color="#0A2989" used_g="120.0"/>'
+            '<filament id="4" type="PLA" color="#FF6A13" used_g="45.0"/>'
+            '</plate></config>',
+        )
+
+    rc, rec = _run_cli(
+        ["reconcile-history", "--file", str(inv), "--snapshots-json", str(snaps_file), "--scan-3mf-dir", str(scan_dir)],
+        capsys,
+    )
+    assert rc == 0
+    assert rec["snapshots_scanned"] == 8
+    assert rec["discovered_rfid_uuids"]["bambu_10601"] == ["UUIDB1"]
+    assert rec["dropout_counts_by_spool"] == {"bambu_10601": 3}
+    assert "bambu_10402" not in rec["dropout_counts_by_spool"]
+    assert rec["flagged_suspect_low_ids"] == ["bambu_10601"]
+    assert rec["estimated_printed_grams_by_spool"]["bambu_10601"] == 120.0
+    assert rec["estimated_printed_grams_by_spool"]["bambu_10301"] == 45.0
+
+    # Re-running reconcile-history is idempotent (count stays 3, not 6)
+    rc, rec2 = _run_cli(
+        ["reconcile-history", "--file", str(inv), "--snapshots-json", str(snaps_file)],
+        capsys,
+    )
+    assert rc == 0 and rec2["dropout_counts_by_spool"] == {"bambu_10601": 3}
+
+    # alerts surfaces Blue suspect_low reorder warning AND A4 touchscreen mismatch info!
+    ams_now = _write_ams_status(
+        tmp_path / "ams_now.json",
+        [
+            {"slot": 1, "label": "A1", "present": True, "hex": "#FFFFFF", "type": "PLA", "sub_brand": "PLA Basic", "rfid_verified": True, "rfid_uuid": "UUIDW1", "remain_grams": 700.0, "remain_unknown": False},
+            {"slot": 3, "label": "A3", "present": True, "hex": "#0A2989", "type": "PLA", "sub_brand": "", "rfid_verified": False, "slot_assignment_source": "manual", "remain_grams": None, "remain_unknown": True},
+            {"slot": 4, "label": "A4", "present": True, "hex": "#6F5034", "type": "PLA", "sub_brand": "", "rfid_verified": False, "slot_assignment_source": "manual", "remain_grams": None, "remain_unknown": True},
+        ],
+    )
+    rc, al = _run_cli(["alerts", "--file", str(inv), "--ams-status", str(ams_now)], capsys)
+    assert rc == 0
+    assert al["has_alerts"] is True
+    assert al["counts_by_severity"]["warning"] == 1
+    assert al["reorder_shopping_list"][0]["id"] == "bambu_10601"
+    assert al["reorder_shopping_list"][0]["level"] == "suspect_low"
+    assert any(a["code"] == "reorder_suspect_low" and a["spool_id"] == "bambu_10601" for a in al["alerts"])
+    assert any(a["code"] == "ams_color_mismatch" and a["slot"] == "A4" for a in al["alerts"])
