@@ -449,3 +449,91 @@ def test_low_spool_tracking_reorder_list_and_log_usage_from_3mf(
     # Invalid threshold (critical > low) fails cleanly
     rc_bad, _ = _run_cli(["low", "--file", str(inv), "--low-grams", "50", "--critical-grams", "100"], capsys)
     assert rc_bad == 2
+
+
+def test_greptile_low_spool_and_usage_regressions(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import zipfile
+
+    # 1. Archive-vs-AMS slot conflict is REJECTED (never deducts from wrong color in A1)
+    inv_c = tmp_path / "conflict_inv.json"
+    _run_cli(["add", "--file", str(inv_c), "--code", "10100", "--remain-grams", "600"], capsys)
+    _run_cli(["add", "--file", str(inv_c), "--code", "10200", "--remain-grams", "500"], capsys)
+    ams_c = _write_ams_status(
+        tmp_path / "ams_c.json",
+        [
+            {"slot": 1, "label": "A1", "present": True, "hex": "#FFFFFF", "type": "PLA", "sub_brand": "PLA Basic", "rfid_verified": True, "remain_grams": 600.0},
+            {"slot": 2, "label": "A2", "present": True, "hex": "#C12E1F", "type": "PLA", "sub_brand": "PLA Basic", "rfid_verified": True, "remain_grams": 500.0},
+        ],
+    )
+    bad_3mf = tmp_path / "red_as_id1.gcode.3mf"
+    with zipfile.ZipFile(bad_3mf, "w") as zf:
+        zf.writestr(
+            "Metadata/slice_info.config",
+            '<?xml version="1.0"?><config><plate><filament id="1" type="PLA" color="#C12E1F" used_g="40.0"/></plate></config>',
+        )
+    rc, res_c = _run_cli(["log-usage", "--file", str(inv_c), "--from-3mf", str(bad_3mf), "--ams-status", str(ams_c)], capsys)
+    assert rc == 0
+    assert res_c["deducted"] == []
+    assert len(res_c["skipped"]) == 1 and "ams_slot_mismatch" in res_c["skipped"][0]["reason"]
+    # Explicit --slot-map resolves it cleanly onto Red (10200) without touching White (10100)
+    rc, res_map = _run_cli(
+        ["log-usage", "--file", str(inv_c), "--from-3mf", str(bad_3mf), "--ams-status", str(ams_c), "--slot-map", "1:bambu_10200"],
+        capsys,
+    )
+    assert rc == 0 and res_map["deducted"][0]["spool_id"] == "bambu_10200"
+    assert res_map["deducted"][0]["after_total_grams"] == 460.0
+
+    # 2. Ambiguous white PLA match (both PLA Basic Jade White and PLA Matte Ivory White in inventory) is SKIPPED
+    inv_a = tmp_path / "ambig_inv.json"
+    _run_cli(["add", "--file", str(inv_a), "--code", "10100", "--remain-grams", "500"], capsys)
+    _run_cli(["add", "--file", str(inv_a), "--code", "11100", "--remain-grams", "500"], capsys)
+    white_3mf = tmp_path / "white_pla.gcode.3mf"
+    with zipfile.ZipFile(white_3mf, "w") as zf:
+        zf.writestr(
+            "Metadata/slice_info.config",
+            '<?xml version="1.0"?><config><plate><filament id="1" type="PLA" color="#FFFFFF" used_g="55.0"/></plate></config>',
+        )
+    rc, res_a = _run_cli(["log-usage", "--file", str(inv_a), "--from-3mf", str(white_3mf)], capsys)
+    assert rc == 0
+    assert res_a["deducted"] == []
+    assert len(res_a["skipped"]) == 1
+    assert "ambiguous_spool_match" in res_a["skipped"][0]["reason"]
+    assert set(res_a["skipped"][0]["candidates"]) == {"bambu_10100", "bambu_11100"}
+
+    # 3. Multi-bay loaded qty=2 with 70g + 80g sums to 150g (low), NOT 1070g (ok)
+    inv_m = tmp_path / "multibay_inv.json"
+    _run_cli(["add", "--file", str(inv_m), "--code", "10100", "--qty", "2", "--remain-grams", "700"], capsys)
+    ams_m = _write_ams_status(
+        tmp_path / "ams_m.json",
+        [
+            {"slot": 1, "label": "A1", "present": True, "hex": "#FFFFFF", "type": "PLA", "sub_brand": "PLA Basic", "rfid_verified": True, "remain_grams": 70.0, "remain_unknown": False},
+            {"slot": 2, "label": "A2", "present": True, "hex": "#FFFFFF", "type": "PLA", "sub_brand": "PLA Basic", "rfid_verified": True, "remain_grams": 80.0, "remain_unknown": False},
+        ],
+    )
+    rc, low_m = _run_cli(["low", "--file", str(inv_m), "--ams-status", str(ams_m)], capsys)
+    assert rc == 0
+    assert len(low_m["low_spools"]) == 1
+    assert low_m["low_spools"][0]["total_remain_grams"] == 150.0
+    assert low_m["low_spools"][0]["level"] == "low"
+    assert [r["id"] for r in low_m["reorder_list"]] == ["bambu_10100"]
+
+    # 4. Reorder list deduplicates same-code low records and suppresses when replenished by an arrived replacement
+    inv_r = tmp_path / "reorder_group_inv.json"
+    _run_cli(["add", "--file", str(inv_r), "--id", "red_a", "--code", "10200", "--remain-grams", "80"], capsys)
+    _run_cli(["add", "--file", str(inv_r), "--id", "red_b", "--code", "10200", "--remain-grams", "90"], capsys)
+    # Combined 170g <= 200g -> emit ONE deduplicated reorder entry (not two!)
+    rc, low_r1 = _run_cli(["low", "--file", str(inv_r)], capsys)
+    assert rc == 0
+    assert len(low_r1["reorder_list"]) == 1
+    assert low_r1["reorder_list"][0]["total_remain_grams"] == 170.0
+    assert set(low_r1["reorder_list"][0]["grouped_spool_ids"]) == {"red_a", "red_b"}
+
+    # Add an empty Blue + a fresh 1000g Blue replacement -> combined 1000g > 200g -> NOT in reorder_list!
+    _run_cli(["add", "--file", str(inv_r), "--id", "blue_old", "--code", "10601", "--status", "empty", "--qty", "0"], capsys)
+    _run_cli(["add", "--file", str(inv_r), "--id", "blue_new", "--code", "10601", "--qty", "1", "--remain-grams", "1000"], capsys)
+    rc, low_r2 = _run_cli(["low", "--file", str(inv_r)], capsys)
+    assert rc == 0
+    assert all(r["code"] != "10601" for r in low_r2["reorder_list"])
+    assert "blue_old" in low_r2["replenished_low_ids"]

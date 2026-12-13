@@ -614,18 +614,35 @@ def _apply_level_metrics(
         out["is_low"] = True
         return out
 
-    if rg is None:
-        out["total_remain_grams"] = None
-        out["remain_pct"] = None
-        out["level"] = "unknown"
-        out["is_low"] = False
-        return out
+    loaded_remains = out.get("loaded_slot_remains")
+    if isinstance(loaded_remains, list) and loaded_remains:
+        n_loaded = len(loaded_remains)
+        if any(v is None for v in loaded_remains):
+            out["total_remain_grams"] = None
+            out["remain_pct"] = None
+            out["level"] = "unknown"
+            out["is_low"] = False
+            return out
+        known_loaded = [max(0.0, float(v)) for v in loaded_remains]
+        shelf_backups = max(0, qty - n_loaded)
+        rg_f = min(known_loaded)
+        out["remain_grams"] = round(rg_f, 1)
+        total = round(sum(known_loaded) + shelf_backups * sw, 1)
+        out["total_remain_grams"] = total
+        out["remain_pct"] = round(min(100.0, max(0.0, (rg_f / sw) * 100.0)), 1)
+    else:
+        if rg is None:
+            out["total_remain_grams"] = None
+            out["remain_pct"] = None
+            out["level"] = "unknown"
+            out["is_low"] = False
+            return out
+        rg_f = max(0.0, float(rg))
+        out["remain_grams"] = round(rg_f, 1)
+        total = round(rg_f + max(0, qty - 1) * sw, 1)
+        out["total_remain_grams"] = total
+        out["remain_pct"] = round(min(100.0, max(0.0, (rg_f / sw) * 100.0)), 1)
 
-    rg_f = max(0.0, float(rg))
-    out["remain_grams"] = round(rg_f, 1)
-    total = round(rg_f + max(0, qty - 1) * sw, 1)
-    out["total_remain_grams"] = total
-    out["remain_pct"] = round(min(100.0, max(0.0, (rg_f / sw) * 100.0)), 1)
     if total <= 0.0:
         out["level"] = "empty"
         out["is_low"] = True
@@ -832,30 +849,46 @@ def _extract_ams_bays(
     return verified, unassigned, all_bays
 
 
-def _match_slot_to_spool(slot: Dict[str, Any], spools: Sequence[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
-    """Find best matching spool record for a live AMS slot (compatible material + exact or close hex)."""
+def _find_matching_spools_for_slot(
+    slot: Dict[str, Any],
+    spools: Sequence[Dict[str, Any]],
+    include_empty: bool = True,
+) -> List[Dict[str, Any]]:
+    """Return all compatible matching spools for a slot (exact hex+sub-material tier preferred when unambiguous)."""
     s_hex = slot["hex"]
-    candidates: List[Tuple[float, int, Dict[str, Any]]] = []
+    s_mat = str(slot.get("material") or "PLA")
+    exact_tier: List[Tuple[float, int, Dict[str, Any]]] = []
+    close_tier: List[Tuple[float, int, Dict[str, Any]]] = []
     for sp in spools:
-        if sp.get("status") == "ordered":
+        st = sp.get("status", "on_hand")
+        if st == "ordered":
+            continue
+        if not include_empty and st == "empty":
             continue
         sp_hex = sp.get("hex")
         if not sp_hex:
             continue
         sp_mat = str(sp.get("material") or "PLA")
-        if not _materials_compatible(slot["material"], sp_mat):
+        if not _materials_compatible(s_mat, sp_mat):
             continue
         dist = _rgb_dist(s_hex, sp_hex)
         if dist <= 18.0:
-            # Prefer exact hex, then exact sub-material match, then on_hand over empty
-            pref = (0 if sp.get("status", "on_hand") == "on_hand" else 1) * 10
-            if sp_mat.strip().lower() != slot["material"].strip().lower():
+            pref = (0 if st == "on_hand" else 1) * 10
+            exact_mat = sp_mat.strip().lower() == s_mat.strip().lower()
+            if not exact_mat:
                 pref += 1
-            candidates.append((dist, pref, sp))
-    if not candidates:
-        return None
-    candidates.sort(key=lambda item: (item[0], item[1], item[2]["id"]))
-    return candidates[0][2]
+            if dist == 0.0 and exact_mat:
+                exact_tier.append((dist, pref, sp))
+            close_tier.append((dist, pref, sp))
+    chosen = exact_tier if exact_tier else close_tier
+    chosen.sort(key=lambda item: (item[0], item[1], item[2]["id"]))
+    return [item[2] for item in chosen]
+
+
+def _match_slot_to_spool(slot: Dict[str, Any], spools: Sequence[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Find best matching spool record for a live AMS slot (compatible material + exact or close hex)."""
+    matches = _find_matching_spools_for_slot(slot, spools, include_empty=True)
+    return matches[0] if matches else None
 
 
 def _match_slot_to_catalog(slot: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -879,25 +912,25 @@ def _annotate_loaded_slots(
     low_grams: float = DEFAULT_LOW_GRAMS,
     critical_grams: float = DEFAULT_CRITICAL_GRAMS,
 ) -> List[Dict[str, Any]]:
-    """Attach loaded_in_slots[] (and live RFID remain_grams) to enriched spools."""
+    """Attach loaded_in_slots[] (and summed multi-bay live RFID remain_grams) to enriched spools."""
     by_id = {sp["id"]: sp for sp in enriched_spools}
     for sp in enriched_spools:
         sp["loaded_in_slots"] = []
+        sp.pop("loaded_slot_remains", None)
     live_out: List[Dict[str, Any]] = []
+    touched_ids: List[str] = []
     for slot in live_slots:
         matched = _match_slot_to_spool(slot, enriched_spools)
         slot_view = copy.deepcopy(slot)
         if matched is not None:
             rec = by_id[matched["id"]]
             rec["loaded_in_slots"].append(slot["label"])
+            remains_list = rec.setdefault("loaded_slot_remains", [])
+            remains_list.append(slot["remain_grams"])
             if slot["remain_grams"] is not None:
-                # If multiple bays hold the same spool ID, keep the lowest live active reading for safety
-                if len(rec["loaded_in_slots"]) == 1 or rec.get("remain_grams") is None:
-                    rec["remain_grams"] = slot["remain_grams"]
-                else:
-                    rec["remain_grams"] = min(float(rec["remain_grams"]), float(slot["remain_grams"]))
                 rec["remain_source"] = "rfid"
-                _apply_level_metrics(rec, low_grams=low_grams, critical_grams=critical_grams)
+            if matched["id"] not in touched_ids:
+                touched_ids.append(matched["id"])
             slot_view["spool_id"] = matched["id"]
             slot_view["name"] = matched["name"]
             slot_view["brand"] = matched.get("brand")
@@ -907,6 +940,8 @@ def _annotate_loaded_slots(
             slot_view["name"] = cat["name"] if cat else f"{slot['material']} ({slot['hex']})"
             slot_view["brand"] = cat["brand"] if cat else None
         live_out.append(slot_view)
+    for sid in touched_ids:
+        _apply_level_metrics(by_id[sid], low_grams=low_grams, critical_grams=critical_grams)
     return live_out
 
 
@@ -1232,6 +1267,14 @@ def cmd_sync_ams(args: argparse.Namespace) -> Dict[str, Any]:
     }
 
 
+def _filament_group_key(sp: Dict[str, Any]) -> Tuple[str, str]:
+    code = str(sp.get("code") or "").strip().lower()
+    mat = re.sub(r"\s+", " ", str(sp.get("material") or "").strip().lower())
+    if code:
+        return (f"code:{code}", mat)
+    return (f"id:{sp['id'].lower()}", mat)
+
+
 def cmd_low(args: argparse.Namespace) -> Dict[str, Any]:
     """Report low, critical, empty, and unknown-weight spools plus a deduplicated reorder list."""
     low_g, crit_g = _validate_thresholds(args.low_grams, args.critical_grams)
@@ -1243,11 +1286,10 @@ def cmd_low(args: argparse.Namespace) -> Dict[str, Any]:
     live_slots, unassigned_slots, _ = _extract_ams_bays(ams_status)
     _annotate_loaded_slots(enriched, live_slots, low_grams=low_g, critical_grams=crit_g)
 
-    ordered = [sp for sp in enriched if sp["status"] == "ordered"]
-    ordered_keys = {
-        (str(sp.get("code") or "").lower() or sp["id"].lower(), str(sp.get("material") or "").lower())
-        for sp in ordered
-    }
+    # Group all inventory records by filament key so replenished stock & duplicates are evaluated together
+    groups: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
+    for sp in enriched:
+        groups.setdefault(_filament_group_key(sp), []).append(sp)
 
     def brief(sp: Dict[str, Any]) -> Dict[str, Any]:
         return {
@@ -1281,12 +1323,39 @@ def cmd_low(args: argparse.Namespace) -> Dict[str, Any]:
 
     reorder_list: List[Dict[str, Any]] = []
     already_ordered_low_ids: List[str] = []
+    replenished_low_ids: List[str] = []
+    seen_group_keys = set()
+
     for sp in critical_list + low_list:
-        key = (str(sp.get("code") or "").lower() or sp["id"].lower(), str(sp.get("material") or "").lower())
-        if key in ordered_keys:
-            already_ordered_low_ids.append(sp["id"])
-        else:
-            reorder_list.append(brief(sp))
+        gkey = _filament_group_key(sp)
+        if gkey in seen_group_keys:
+            continue
+        seen_group_keys.add(gkey)
+        members = groups[gkey]
+        has_ordered = any(m["status"] == "ordered" for m in members)
+        low_members = [m for m in members if m["is_low"]]
+        on_hand_members = [m for m in members if m["status"] == "on_hand"]
+        # Sum known stock across all non-ordered records for this filament
+        known_total = round(
+            sum(float(m["total_remain_grams"]) for m in members if m["status"] != "ordered" and m["total_remain_grams"] is not None),
+            1,
+        )
+        has_unknown_on_hand = any(m["total_remain_grams"] is None for m in on_hand_members)
+
+        if known_total > low_g or has_unknown_on_hand:
+            replenished_low_ids.extend(m["id"] for m in low_members)
+            continue
+        if has_ordered:
+            already_ordered_low_ids.extend(m["id"] for m in low_members)
+            continue
+
+        entry = brief(sp)
+        entry["total_remain_grams"] = known_total
+        entry["qty"] = sum(int(m["qty"]) for m in members if m["status"] != "ordered")
+        entry["level"] = "empty" if known_total <= 0.0 else ("critical" if known_total <= crit_g else "low")
+        if len(low_members) > 1:
+            entry["grouped_spool_ids"] = [m["id"] for m in low_members]
+        reorder_list.append(entry)
 
     return {
         "verdict": "OK",
@@ -1307,6 +1376,7 @@ def cmd_low(args: argparse.Namespace) -> Dict[str, Any]:
         "healthy_spools": [brief(sp) for sp in healthy_list],
         "reorder_list": reorder_list,
         "already_ordered_low_ids": already_ordered_low_ids,
+        "replenished_low_ids": replenished_low_ids,
         "unassigned_slots": unassigned_slots,
     }
 
@@ -1425,6 +1495,26 @@ def _deduct_grams_in_place(
     }
 
 
+def _parse_slot_map(raw: Optional[str]) -> Dict[int, str]:
+    """Parse '1:bambu_10200,2:bambu_10501' into {1: 'bambu_10200', 2: 'bambu_10501'}."""
+    out: Dict[int, str] = {}
+    if not raw:
+        return out
+    for part in raw.split(","):
+        item = part.strip()
+        if not item:
+            continue
+        if ":" not in item:
+            raise SpoolError(f"Invalid --slot-map entry {item!r}; expected <slot_number>:<spool_id>.")
+        k_s, v_s = item.split(":", 1)
+        k_s = k_s.strip()
+        v_s = v_s.strip()
+        if not k_s.isdigit() or int(k_s) < 1 or not v_s:
+            raise SpoolError(f"Invalid --slot-map entry {item!r}; expected <slot_number>:<spool_id>.")
+        out[int(k_s)] = v_s
+    return out
+
+
 def cmd_log_usage(args: argparse.Namespace) -> Dict[str, Any]:
     """Deduct filament usage manually (--id + --grams) or directly from a sliced .gcode.3mf."""
     low_g, crit_g = _validate_thresholds(args.low_grams, args.critical_grams)
@@ -1434,6 +1524,7 @@ def cmd_log_usage(args: argparse.Namespace) -> Dict[str, Any]:
         if args.grams is None or not math.isfinite(args.grams) or args.grams <= 0:
             raise SpoolError("--grams must be a finite number > 0 when using --id.")
 
+    slot_map = _parse_slot_map(args.slot_map)
     inv_path = Path(args.file) if args.file else default_inventory_path()
     ams_status = _load_ams_status(args.ams_status, live=bool(args.live), host=args.host)
     live_slots, _, _ = _extract_ams_bays(ams_status)
@@ -1465,20 +1556,71 @@ def cmd_log_usage(args: argparse.Namespace) -> Dict[str, Any]:
             slot_usages = _extract_3mf_slot_usage(Path(args.from_3mf).expanduser().resolve())
             for su in slot_usages:
                 slot_num = su["slot"]
-                live_slot = live_by_slot_num.get(slot_num)
                 matched: Optional[Dict[str, Any]] = None
-                if live_slot is not None:
-                    matched = _match_slot_to_spool(live_slot, spools)
-                elif su["hex"]:
-                    matched = _match_slot_to_spool({"hex": su["hex"], "material": su["material"]}, spools)
-                if matched is None:
-                    skipped.append({
-                        "slot": slot_num,
-                        "used_g": su["used_g"],
-                        "hex": su["hex"],
-                        "reason": "no_matching_inventory_spool",
-                    })
-                    continue
+
+                # 1. Explicit caller slot mapping always wins
+                if slot_num in slot_map:
+                    matched = _find_spool(spools, slot_map[slot_num])
+                    if matched is None:
+                        skipped.append({
+                            "slot": slot_num,
+                            "used_g": su["used_g"],
+                            "hex": su["hex"],
+                            "reason": f"slot_map target {slot_map[slot_num]!r} not found in inventory",
+                        })
+                        continue
+                else:
+                    # 2. If AMS status is provided, verify the loaded bay's color & material match the archive
+                    live_slot = live_by_slot_num.get(slot_num)
+                    query_slot: Optional[Dict[str, Any]] = None
+                    if live_slot is not None:
+                        color_ok = (su["hex"] is None) or (_rgb_dist(su["hex"], live_slot["hex"]) <= 18.0)
+                        mat_ok = _materials_compatible(su["material"], live_slot["material"])
+                        if not color_ok or not mat_ok:
+                            skipped.append({
+                                "slot": slot_num,
+                                "used_g": su["used_g"],
+                                "archive_hex": su["hex"],
+                                "archive_material": su["material"],
+                                "ams_label": live_slot["label"],
+                                "ams_hex": live_slot["hex"],
+                                "ams_material": live_slot["material"],
+                                "reason": "ams_slot_mismatch: archive filament conflicts with currently loaded bay; pass --slot-map",
+                            })
+                            continue
+                        query_slot = live_slot
+                    elif su["hex"]:
+                        query_slot = {"hex": su["hex"], "material": su["material"]}
+
+                    if query_slot is None:
+                        skipped.append({
+                            "slot": slot_num,
+                            "used_g": su["used_g"],
+                            "hex": su["hex"],
+                            "reason": "no_matching_inventory_spool",
+                        })
+                        continue
+
+                    candidates = _find_matching_spools_for_slot(query_slot, spools, include_empty=False)
+                    if not candidates:
+                        skipped.append({
+                            "slot": slot_num,
+                            "used_g": su["used_g"],
+                            "hex": su["hex"],
+                            "reason": "no_matching_inventory_spool",
+                        })
+                        continue
+                    if len(candidates) > 1:
+                        skipped.append({
+                            "slot": slot_num,
+                            "used_g": su["used_g"],
+                            "hex": su["hex"],
+                            "candidates": [c["id"] for c in candidates],
+                            "reason": "ambiguous_spool_match: multiple spools match archive color/material; pass --slot-map or --ams-status",
+                        })
+                        continue
+                    matched = candidates[0]
+
                 try:
                     rec = _deduct_grams_in_place(matched, float(su["used_g"]), bool(args.assume_full), today_iso)
                     enr = _enrich_spool(matched, low_grams=low_g, critical_grams=crit_g)
@@ -1833,6 +1975,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_use.add_argument("--id", default=None, help="Spool ID, Bambu code, or name for manual deduction.")
     p_use.add_argument("--grams", type=float, default=None, help="Grams used (required with --id).")
     p_use.add_argument("--from-3mf", default=None, help="Sliced .gcode.3mf archive with Metadata/slice_info.config.")
+    p_use.add_argument("--slot-map", default=None, help="Explicit comma-separated slot-to-spool map (e.g. '1:bambu_10200,2:bambu_10501').")
     p_use.add_argument("--ams-status", default=None, help="Optional bambu_preflight.py status JSON to map slot IDs cleanly.")
     p_use.add_argument("--live", action="store_true", help="Query live AMS status to map slot IDs.")
     p_use.add_argument("--host", default=None, help="Optional printer LAN IP when using --live.")
