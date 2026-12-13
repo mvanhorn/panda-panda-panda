@@ -280,3 +280,84 @@ def test_validation_errors_and_overlapping_writes(tmp_path: Path, capsys: pytest
     assert not errors
     saved = json.loads(inv.read_text(encoding="utf-8"))
     assert {sp["code"] for sp in saved["spools"]} == set(codes)
+
+
+def test_greptile_regressions_slug_id_material_isolation_unassigned_and_empty_bays(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    inv = tmp_path / "spool_inventory.json"
+
+    # 1. Repeated hyphenated --id updates the single slugified record instead of writing duplicates
+    rc1, r1 = _run_cli(["add", "--file", str(inv), "--id", "my-spool", "--hex", "#123456", "--qty", "1"], capsys)
+    rc2, r2 = _run_cli(["add", "--file", str(inv), "--id", "my-spool", "--hex", "#123456", "--qty", "2"], capsys)
+    assert rc1 == 0 and r1["action"] == "added" and r1["spool"]["id"] == "my_spool"
+    assert rc2 == 0 and r2["action"] == "updated" and r2["spool"]["id"] == "my_spool" and r2["spool"]["qty"] == 2
+    rc_inv, inv_check = _run_cli(["inventory", "--file", str(inv)], capsys)
+    assert rc_inv == 0 and inv_check["counts"]["total"] == 1
+
+    # 2. Different sub-materials sharing #FFFFFF (PLA Basic Jade White vs PLA Matte Ivory White) NEVER merge
+    inv_mat = tmp_path / "mat_inv.json"
+    rc, _ = _run_cli(["add", "--file", str(inv_mat), "--code", "10100"], capsys)
+    assert rc == 0
+    ams_matte = _write_ams_status(
+        tmp_path / "ams_matte.json",
+        [
+            {"slot": 1, "label": "A1", "present": True, "hex": "#FFFFFF", "type": "PLA", "sub_brand": "PLA Matte", "rfid_verified": True, "remain_grams": 850.0, "remain_unknown": False},
+            {"slot": 2, "label": "A2", "present": False},
+            {"slot": 3, "label": "A3", "present": False},
+            {"slot": 4, "label": "A4", "present": False},
+        ],
+    )
+    rc, sync_m = _run_cli(["sync-ams", "--file", str(inv_mat), "--ams-status", str(ams_matte)], capsys)
+    assert rc == 0
+    assert sync_m["added_ids"] == ["bambu_11100"]
+    assert sync_m["updated_ids"] == []
+    # Requesting PLA Basic Jade White (10100) must NOT keep PLA Matte Ivory White in A1; it loads into empty A2!
+    rc, plan_m = _run_cli(["plan-swaps", "--file", str(inv_mat), "--ams-status", str(ams_matte), "--colors", "10100"], capsys)
+    assert rc == 0
+    assert plan_m["keep_slots"] == []
+    assert plan_m["swap_count"] == 1
+    assert plan_m["swaps"][0]["slot"] == "A2"
+    assert plan_m["swaps"][0]["unload"] is None
+    assert plan_m["swaps"][0]["load_spool_id"] == "bambu_10100"
+
+    # 3. needs_manual_assignment=True seated spool with #000000 is NEVER saved as confirmed Black
+    inv_un = tmp_path / "unassigned_inv.json"
+    ams_un = _write_ams_status(
+        tmp_path / "ams_unassigned.json",
+        [
+            {"slot": 1, "label": "A1", "present": True, "hex": "#000000", "type": "", "sub_brand": "", "rfid_verified": False, "needs_manual_assignment": True},
+            {"slot": 2, "label": "A2", "present": False},
+            {"slot": 3, "label": "A3", "present": False},
+            {"slot": 4, "label": "A4", "present": False},
+        ],
+    )
+    rc, sync_u = _run_cli(["sync-ams", "--file", str(inv_un), "--ams-status", str(ams_un)], capsys)
+    assert rc == 0
+    assert sync_u["synced_slots"] == 0
+    assert sync_u["skipped_unassigned_slots"] == 1
+    assert sync_u["added_ids"] == []
+    assert len(sync_u["unassigned_slots"]) == 1 and sync_u["unassigned_slots"][0]["label"] == "A1"
+    rc, plan_u = _run_cli(["plan-swaps", "--file", str(inv_un), "--ams-status", str(ams_un), "--colors", "Black"], capsys)
+    assert rc == 0
+    assert plan_u["ready_without_swaps"] is False
+    assert plan_u["missing_colors"] == ["Black"]
+
+    # 4. Empty bays (A2-A4) are preferred over unloading occupied Red in A1
+    inv_emp = tmp_path / "empty_bays_inv.json"
+    rc, _ = _run_cli(["add", "--file", str(inv_emp), "--code", "10501"], capsys)
+    assert rc == 0
+    ams_one = _write_ams_status(
+        tmp_path / "ams_one.json",
+        [
+            {"slot": 1, "label": "A1", "present": True, "hex": "#C12E1F", "type": "PLA", "sub_brand": "PLA Basic", "rfid_verified": True},
+            {"slot": 2, "label": "A2", "present": False},
+            {"slot": 3, "label": "A3", "present": False},
+            {"slot": 4, "label": "A4", "present": False},
+        ],
+    )
+    rc, plan_e = _run_cli(["plan-swaps", "--file", str(inv_emp), "--ams-status", str(ams_one), "--colors", "Bambu Green"], capsys)
+    assert rc == 0
+    assert plan_e["swap_count"] == 1
+    assert plan_e["swaps"][0]["slot"] == "A2"
+    assert plan_e["swaps"][0]["unload"] is None

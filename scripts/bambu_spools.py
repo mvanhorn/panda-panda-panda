@@ -455,6 +455,20 @@ def _base_material(mat: str) -> str:
     return s or "PLA"
 
 
+def _materials_compatible(mat_a: str, mat_b: str) -> bool:
+    """Never merge two distinct known sub-materials (e.g. PLA Basic vs PLA Matte)."""
+    a = re.sub(r"\s+", " ", str(mat_a or "").strip().lower())
+    b = re.sub(r"\s+", " ", str(mat_b or "").strip().lower())
+    if not a or not b or a == b:
+        return True
+    ba = _base_material(a)
+    bb = _base_material(b)
+    if ba != bb:
+        return False
+    # Allow matching only when at least one side is generic (just the base family like "pla")
+    return a == ba.lower() or b == bb.lower()
+
+
 def resolve_catalog_entry(query: str) -> Optional[Dict[str, Any]]:
     """Resolve an official Bambu catalog entry by catalog ID, 5-digit code, or exact unique name."""
     raw = query.strip()
@@ -606,9 +620,10 @@ def _find_spool(spools: List[Dict[str, Any]], query: str) -> Optional[Dict[str, 
     if not q:
         return None
     low = q.lower()
-    # 1. Exact ID
+    slug = _slugify(q)
+    # 1. Exact ID or normalized slug ID
     for sp in spools:
-        if sp["id"] == q or sp["id"].lower() == low:
+        if sp["id"] == q or sp["id"].lower() == low or sp["id"].lower() == slug:
             return sp
     # 2. Exact Bambu code or catalog ID
     cat = resolve_catalog_entry(q)
@@ -668,24 +683,54 @@ def _load_ams_status(path: Optional[str], live: bool = False, host: Optional[str
     return None
 
 
-def _extract_present_ams_slots(ams_status: Optional[Dict[str, Any]]) -> List[Dict[str, Any]]:
+def _extract_ams_bays(
+    ams_status: Optional[Dict[str, Any]],
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[str]]:
+    """Return (verified_slots, unassigned_slots, all_bay_labels) from a preflight status snapshot."""
     if not ams_status:
-        return []
-    out: List[Dict[str, Any]] = []
-    for raw in ams_status.get("ams_slots") or []:
+        return [], [], []
+    verified: List[Dict[str, Any]] = []
+    unassigned: List[Dict[str, Any]] = []
+    all_bays: List[str] = []
+    for idx, raw in enumerate(ams_status.get("ams_slots") or [], start=1):
         if not isinstance(raw, dict):
             continue
+        slot_num = int(raw.get("slot") or idx)
+        label = str(raw.get("label") or _slot_label_for_index(slot_num))
+        if label not in all_bays:
+            all_bays.append(label)
         if not raw.get("present"):
             continue
         raw_hex = str(raw.get("hex") or "").strip()
-        if not raw_hex:
+        raw_sub = str(raw.get("sub_brand") or "").strip()
+        raw_type = str(raw.get("type") or "").strip()
+        needs_manual = bool(raw.get("needs_manual_assignment", False))
+        # Seated spools needing manual assignment (or lacking both material and color) stay unverified
+        if needs_manual or not raw_hex or (not raw_sub and not raw_type):
+            unassigned.append({
+                "slot": slot_num,
+                "label": label,
+                "present": True,
+                "needs_manual_assignment": True,
+                "reported_hex": raw_hex or None,
+                "reported_material": raw_sub or raw_type or None,
+                "nozzle": raw.get("nozzle"),
+            })
             continue
         try:
             hx = normalize_hex(raw_hex)
         except SpoolError:
+            unassigned.append({
+                "slot": slot_num,
+                "label": label,
+                "present": True,
+                "needs_manual_assignment": True,
+                "reported_hex": raw_hex,
+                "reported_material": raw_sub or raw_type or None,
+                "nozzle": raw.get("nozzle"),
+            })
             continue
-        label = str(raw.get("label") or f"A{raw.get('slot', len(out) + 1)}")
-        mat = str(raw.get("sub_brand") or raw.get("type") or "PLA").strip() or "PLA"
+        mat = raw_sub or raw_type
         remain = None
         if not raw.get("remain_unknown") and raw.get("remain_grams") is not None:
             try:
@@ -694,25 +739,24 @@ def _extract_present_ams_slots(ams_status: Optional[Dict[str, Any]]) -> List[Dic
                     remain = round(rv, 1)
             except (TypeError, ValueError):
                 remain = None
-        out.append({
-            "slot": int(raw.get("slot") or (len(out) + 1)),
+        verified.append({
+            "slot": slot_num,
             "label": label,
             "hex": hx,
             "material": mat,
-            "type": str(raw.get("type") or _base_material(mat)),
+            "type": raw_type or _base_material(mat),
             "remain_grams": remain,
             "remain_unknown": bool(raw.get("remain_unknown", remain is None)),
             "rfid_verified": bool(raw.get("rfid_verified", False)),
-            "needs_manual_assignment": bool(raw.get("needs_manual_assignment", False)),
+            "needs_manual_assignment": False,
             "nozzle": raw.get("nozzle"),
         })
-    return out
+    return verified, unassigned, all_bays
 
 
 def _match_slot_to_spool(slot: Dict[str, Any], spools: Sequence[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
-    """Find best matching spool record for a live AMS slot (same base material, exact or close hex)."""
+    """Find best matching spool record for a live AMS slot (compatible material + exact or close hex)."""
     s_hex = slot["hex"]
-    s_base = _base_material(slot["material"])
     candidates: List[Tuple[float, int, Dict[str, Any]]] = []
     for sp in spools:
         if sp.get("status") == "ordered":
@@ -720,14 +764,14 @@ def _match_slot_to_spool(slot: Dict[str, Any], spools: Sequence[Dict[str, Any]])
         sp_hex = sp.get("hex")
         if not sp_hex:
             continue
-        sp_base = _base_material(str(sp.get("material") or "PLA"))
-        if sp_base != s_base:
+        sp_mat = str(sp.get("material") or "PLA")
+        if not _materials_compatible(slot["material"], sp_mat):
             continue
         dist = _rgb_dist(s_hex, sp_hex)
         if dist <= 18.0:
-            # Prefer exact hex, then on_hand over empty, then exact sub-material match
+            # Prefer exact hex, then exact sub-material match, then on_hand over empty
             pref = (0 if sp.get("status", "on_hand") == "on_hand" else 1) * 10
-            if str(sp.get("material") or "").lower() != slot["material"].lower():
+            if sp_mat.strip().lower() != slot["material"].strip().lower():
                 pref += 1
             candidates.append((dist, pref, sp))
     if not candidates:
@@ -738,10 +782,9 @@ def _match_slot_to_spool(slot: Dict[str, Any], spools: Sequence[Dict[str, Any]])
 
 def _match_slot_to_catalog(slot: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     s_hex = slot["hex"]
-    s_base = _base_material(slot["material"])
     best: Optional[Tuple[float, int, Dict[str, Any]]] = None
     for cat in SPOOL_CATALOG.values():
-        if _base_material(cat["material"]) != s_base:
+        if not _materials_compatible(slot["material"], cat["material"]):
             continue
         dist = _rgb_dist(s_hex, cat["hex"])
         if dist <= 12.0:
@@ -807,7 +850,7 @@ def cmd_inventory(args: argparse.Namespace) -> Dict[str, Any]:
     today = datetime.date.fromisoformat(_validate_iso_date(args.today)) if args.today else datetime.date.today()
     enriched = [_enrich_spool(sp, today=today) for sp in data["spools"]]
     ams_status = _load_ams_status(args.ams_status, live=bool(args.live), host=args.host)
-    live_slots = _extract_present_ams_slots(ams_status)
+    live_slots, unassigned_slots, _ = _extract_ams_bays(ams_status)
     loaded_views = _annotate_loaded_slots(enriched, live_slots)
 
     if args.status != "all":
@@ -835,9 +878,11 @@ def cmd_inventory(args: argparse.Namespace) -> Dict[str, Any]:
             "ordered": len(ordered),
             "empty": len(empty),
             "delivery_due": len(due_ids),
+            "unassigned_ams_slots": len(unassigned_slots),
         },
         "delivery_due_ids": due_ids,
         "loaded_slots": loaded_views,
+        "unassigned_slots": unassigned_slots,
         "spools": filtered,
     }
 
@@ -859,21 +904,25 @@ def cmd_add(args: argparse.Namespace) -> Dict[str, Any]:
     hex_val = normalize_hex(args.hex) if args.hex else None
 
     cat = resolve_catalog_entry(args.code or raw_key)
+    if args.id:
+        normalized_id = cat["id"] if (cat and args.id.strip().lower() in (cat["id"], cat["code"].lower())) else _slugify(args.id)
+    else:
+        normalized_id = cat["id"] if cat else _slugify(raw_key)
 
     with _inventory_lock(inv_path):
         data, _ = load_inventory(inv_path)
         spools = data["spools"]
-        existing = _find_spool(spools, args.id or args.code or "")
+        existing = _find_spool(spools, normalized_id)
+        if existing is None:
+            existing = _find_spool(spools, args.id or args.code or "")
         created = existing is None
 
         if existing is None:
-            if args.id:
-                new_id = cat["id"] if (cat and args.id.strip().lower() in (cat["id"], cat["code"].lower())) else _slugify(args.id)
-            else:
-                new_id = cat["id"] if cat else _slugify(raw_key)
+            if any(sp["id"].lower() == normalized_id.lower() for sp in spools):
+                raise SpoolError(f"Duplicate spool inventory ID {normalized_id!r}.")
             if not cat and not hex_val:
-                raise SpoolError(f"Custom spool {new_id!r} requires --hex #RRGGBB (or pass a known Bambu --code).")
-            existing = {"id": new_id}
+                raise SpoolError(f"Custom spool {normalized_id!r} requires --hex #RRGGBB (or pass a known Bambu --code).")
+            existing = {"id": normalized_id}
             if cat:
                 existing["code"] = cat["code"]
                 existing["brand"] = cat["brand"]
@@ -996,7 +1045,7 @@ def cmd_sync_ams(args: argparse.Namespace) -> Dict[str, Any]:
     if not args.ams_status and not args.live:
         raise SpoolError("Pass --ams-status <status.json> or --live to sync from your printer.")
     ams_status = _load_ams_status(args.ams_status, live=bool(args.live), host=args.host)
-    live_slots = _extract_present_ams_slots(ams_status)
+    live_slots, unassigned_slots, _ = _extract_ams_bays(ams_status)
     today_iso = _today_iso()
 
     added_ids: List[str] = []
@@ -1070,9 +1119,11 @@ def cmd_sync_ams(args: argparse.Namespace) -> Dict[str, Any]:
         "verdict": "OK",
         "inventory_path": str(inv_path),
         "synced_slots": len(live_slots),
+        "skipped_unassigned_slots": len(unassigned_slots),
         "added_ids": added_ids,
         "updated_ids": updated_ids,
         "loaded_slots": loaded_views,
+        "unassigned_slots": unassigned_slots,
     }
 
 
@@ -1084,7 +1135,7 @@ def cmd_palette(args: argparse.Namespace) -> Dict[str, Any]:
     today = datetime.date.fromisoformat(_validate_iso_date(args.today)) if args.today else datetime.date.today()
     enriched = [_enrich_spool(sp, today=today) for sp in data["spools"]]
     ams_status = _load_ams_status(args.ams_status, live=bool(args.live), host=args.host)
-    live_slots = _extract_present_ams_slots(ams_status)
+    live_slots, unassigned_slots, _ = _extract_ams_bays(ams_status)
     loaded_views = _annotate_loaded_slots(enriched, live_slots)
 
     on_hand = [sp for sp in enriched if sp["status"] == "on_hand"]
@@ -1126,6 +1177,7 @@ def cmd_palette(args: argparse.Namespace) -> Dict[str, Any]:
         "exists": exists,
         "ams_slot_limit": args.slots,
         "loaded_slots": loaded_views,
+        "unassigned_slots": unassigned_slots,
         "shelf_spools": [
             {
                 "id": sp["id"],
@@ -1153,6 +1205,7 @@ def cmd_palette(args: argparse.Namespace) -> Dict[str, Any]:
         "all_on_hand_colors": all_colors,
         "counts": {
             "loaded": len(loaded_views),
+            "unassigned_ams_slots": len(unassigned_slots),
             "shelf": len(shelf_spools),
             "ordered": len(ordered_spools),
             "total_on_hand_colors": len(all_colors),
@@ -1236,10 +1289,10 @@ def cmd_plan_swaps(args: argparse.Namespace) -> Dict[str, Any]:
     data, _ = load_inventory(inv_path)
     enriched = [_enrich_spool(sp) for sp in data["spools"]]
     ams_status = _load_ams_status(args.ams_status, live=bool(args.live), host=args.host)
-    live_slots = _extract_present_ams_slots(ams_status)
+    live_slots, unassigned_slots, reported_bays = _extract_ams_bays(ams_status)
     loaded_views = _annotate_loaded_slots(enriched, live_slots)
     on_hand = [sp for sp in enriched if sp["status"] == "on_hand"]
-    # Also include unmatched live AMS slots so plan-swaps works even before the first sync-ams
+    # Also include unmatched verified live AMS slots so plan-swaps works even before the first sync-ams
     for lv in loaded_views:
         if lv.get("spool_id") is None:
             cat = _match_slot_to_catalog(lv)
@@ -1273,13 +1326,19 @@ def cmd_plan_swaps(args: argparse.Namespace) -> Dict[str, Any]:
     slot_limit = args.slots
     fits_ams = len(resolved) + len(missing) <= slot_limit
 
-    # Build slot table from live AMS (or synthetic A1..A4, B1..B4 if offline)
-    if loaded_views:
-        slot_table = {lv["label"]: lv for lv in loaded_views}
-        ordered_labels = [lv["label"] for lv in loaded_views]
-    else:
-        ordered_labels = [_slot_label_for_index(i) for i in range(1, slot_limit + 1)]
-        slot_table = {}
+    # Build full bay table from live AMS (including empty and unassigned bays) plus synthetic bays up to slot_limit
+    slot_table: Dict[str, Dict[str, Any]] = {lv["label"]: lv for lv in loaded_views}
+    unassigned_table: Dict[str, Dict[str, Any]] = {u["label"]: u for u in unassigned_slots}
+    occupied_labels = set(slot_table.keys()) | set(unassigned_table.keys())
+
+    ordered_bays: List[str] = []
+    for lbl in reported_bays:
+        if lbl not in ordered_bays and len(ordered_bays) < slot_limit:
+            ordered_bays.append(lbl)
+    for i in range(1, slot_limit + 1):
+        lbl = _slot_label_for_index(i)
+        if lbl not in ordered_bays and len(ordered_bays) < slot_limit:
+            ordered_bays.append(lbl)
 
     keep_slots: List[Dict[str, Any]] = []
     kept_labels = set()
@@ -1299,11 +1358,10 @@ def cmd_plan_swaps(args: argparse.Namespace) -> Dict[str, Any]:
         else:
             need_loading.append(sp)
 
-    available_labels = [lbl for lbl in ordered_labels if lbl not in kept_labels]
-    for i in range(1, slot_limit + 1):
-        lbl = _slot_label_for_index(i)
-        if lbl not in kept_labels and lbl not in available_labels and len(kept_labels) + len(available_labels) < slot_limit:
-            available_labels.append(lbl)
+    # Prefer empty bays first so we never unload a seated spool when an empty bay is available
+    empty_labels = [lbl for lbl in ordered_bays if lbl not in kept_labels and lbl not in occupied_labels]
+    occupied_unused_labels = [lbl for lbl in ordered_bays if lbl not in kept_labels and lbl in occupied_labels]
+    available_labels = empty_labels + occupied_unused_labels
 
     swaps: List[Dict[str, Any]] = []
     overflow: List[Dict[str, Any]] = []
@@ -1311,9 +1369,16 @@ def cmd_plan_swaps(args: argparse.Namespace) -> Dict[str, Any]:
         if available_labels:
             lbl = available_labels.pop(0)
             prev = slot_table.get(lbl)
+            unassigned_prev = unassigned_table.get(lbl)
+            if prev is not None:
+                unload_desc: Optional[str] = f"{prev['name']} ({prev['hex']})"
+            elif unassigned_prev is not None:
+                unload_desc = "Unassigned seated spool (needs_manual_assignment)"
+            else:
+                unload_desc = None
             swaps.append({
                 "slot": lbl,
-                "unload": f"{prev['name']} ({prev['hex']})" if prev else None,
+                "unload": unload_desc,
                 "load_spool_id": sp["id"],
                 "load": f"{sp['name']} ({sp['hex']})",
                 "hex": sp["hex"],
@@ -1330,6 +1395,7 @@ def cmd_plan_swaps(args: argparse.Namespace) -> Dict[str, Any]:
         "swap_count": len(swaps),
         "keep_slots": keep_slots,
         "swaps": swaps,
+        "unassigned_slots": unassigned_slots,
         "missing_colors": missing,
         "overflow_colors": overflow,
     }
