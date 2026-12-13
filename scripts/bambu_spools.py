@@ -36,7 +36,8 @@ DEFAULT_CRITICAL_GRAMS = 100.0
 SUSPECT_LOW_DROPOUT_THRESHOLD = 2
 ACTIVE_TRAY_STATES = {10, 11, 26, 27}
 AMS_HT_FIRST_ID = 128
-AMS_HT_TYPE = 2
+AMS_TYPE_NAMES = {1: "ams", 2: "ams_lite", 3: "ams_2_pro", 4: "ams_ht"}
+AMS_HT_TYPE = 4
 AMS_HT_EXIST_BIT_BASE = 16
 
 
@@ -2534,7 +2535,9 @@ def _parse_snapshot_trays(snap: Dict[str, Any]) -> Tuple[str, str, List[Dict[str
                 type_code = int(raw_info, 16) & 0xF
             except ValueError:
                 type_code = 0
-        is_ht = (type_code == AMS_HT_TYPE) or (ams_id >= AMS_HT_FIRST_ID)
+        if type_code not in AMS_TYPE_NAMES:
+            type_code = AMS_HT_TYPE if ams_id >= AMS_HT_FIRST_ID else 0
+        is_ht = type_code == AMS_HT_TYPE
         decoded_units.append((ams_id, is_ht, unit))
 
     regular_units = sorted((u for u in decoded_units if not u[1]), key=lambda u: u[0])
@@ -2543,7 +2546,7 @@ def _parse_snapshot_trays(snap: Dict[str, Any]) -> Tuple[str, str, List[Dict[str
 
     trays_out = []
     for ams_id, is_ht, unit in regular_units + ht_units:
-        ht_index = ams_id - AMS_HT_FIRST_ID if is_ht else 0
+        ht_index = max(ams_id - AMS_HT_FIRST_ID, 0) if is_ht else 0
         unit_label = f"HT-{chr(ord('A') + max(ht_index, 0))}" if is_ht else chr(ord("A") + max(ams_id, 0))
         for t_idx, tray in enumerate(unit.get("tray") or []):
             if not isinstance(tray, dict):
@@ -2697,6 +2700,7 @@ def cmd_reconcile_history(args: argparse.Namespace) -> Dict[str, Any]:
         # Track dropouts and replacements per physical spool key (RFID UUID or bay-scoped fallback)
         # so two same-color spools seated in different bays never erase each other's dropout history.
         bay_tracker: Dict[str, Dict[str, Any]] = {}
+        bay_last_rfid_phys: Dict[str, Dict[str, Any]] = {}
         phys_dropouts: Dict[str, int] = {}
         phys_last_mode: Dict[str, str] = {}
         phys_spool_id: Dict[str, str] = {}
@@ -2729,12 +2733,14 @@ def cmd_reconcile_history(args: argparse.Namespace) -> Dict[str, Any]:
                             discovered_uuids.setdefault(sid, [])
                             if tr["rfid_uuid"] not in discovered_uuids[sid]:
                                 discovered_uuids[sid].append(tr["rfid_uuid"])
-                        # Retire the previous physical spool ONLY when replaced in the SAME bay by a DIFFERENT
-                        # healthy physical spool of the same record (and the old UUID is not active in another bay).
-                        prev_phys = prev.get("phys_key")
-                        prev_uuid = prev.get("rfid_uuid")
+                        # Retire the previous physical spool ONLY when replaced in the SAME bay (including across
+                        # an intermediate empty-bay snapshot) by a DIFFERENT healthy physical spool of the same
+                        # record, provided the old UUID is not currently seated in another bay.
+                        prior_bay_rfid = bay_last_rfid_phys.get(label) or {}
+                        prev_phys = prior_bay_rfid.get("phys_key")
+                        prev_uuid = prior_bay_rfid.get("rfid_uuid")
                         if (
-                            prev.get("spool_id") == sid
+                            prior_bay_rfid.get("spool_id") == sid
                             and prev_phys
                             and prev_phys != phys_key
                             and tr["rfid_uuid"]
@@ -2743,6 +2749,11 @@ def cmd_reconcile_history(args: argparse.Namespace) -> Dict[str, Any]:
                             and (not prev_uuid or prev_uuid not in snap_present_uuids)
                         ):
                             retired_phys_keys.add(prev_phys)
+                        bay_last_rfid_phys[label] = {
+                            "spool_id": sid,
+                            "phys_key": phys_key,
+                            "rfid_uuid": tr["rfid_uuid"],
+                        }
                         retired_phys_keys.discard(phys_key)
                         phys_spool_id[phys_key] = sid
                         phys_last_mode[phys_key] = "rfid"

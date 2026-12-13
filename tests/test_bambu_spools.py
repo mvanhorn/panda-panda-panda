@@ -910,7 +910,7 @@ def test_greptile_bay_intelligence_regressions(tmp_path: Path, capsys: pytest.Ca
                             },
                             {
                                 "id": "128",
-                                "info": "00000002",
+                                "info": "00000004",
                                 "tray": [
                                     {"id": "0", "tray_color": "00AE42FF", "tray_type": "PLA", "tray_sub_brands": "PLA Basic", "remain": 75, "state": 11, "tag_uid": "HT1", "tray_uuid": "UUID_HT_GREEN", "tray_id_name": "A00-G01", "tray_weight": "1000"},
                                 ],
@@ -941,3 +941,43 @@ def test_greptile_bay_intelligence_regressions(tmp_path: Path, capsys: pytest.Ca
     saved5 = json.loads(inv5.read_text(encoding="utf-8"))
     assert "A4" not in saved5["bay_state"]
     assert saved5["bay_state"]["HT-A"]["spool_id"] == "bambu_10501"
+
+    # 6. [4906963676 & 4906963685] AMS Lite (id=0, info=00000002) parses cleanly, AND replacing a bouncing
+    # spool across an intermediate empty-bay snapshot retires the old UUID and clears suspect_low!
+    inv6 = tmp_path / "lite_swap_inv.json"
+    _run_cli(["add", "--file", str(inv6), "--code", "10601", "--qty", "1"], capsys)
+
+    def _lite_snap(ts: str, exist_bits: str, tray2: Dict[str, Any]) -> Dict[str, Any]:
+        return {
+            "observed_at": ts,
+            "data": json.dumps({
+                "raw": {
+                    "ams": {
+                        "tray_exist_bits": exist_bits,
+                        "ams": [{"id": "0", "info": "00000002", "tray": [tray2]}],
+                    }
+                }
+            }),
+        }
+
+    b_old = {"id": "2", "tray_color": "0A2989FF", "tray_type": "PLA", "tray_sub_brands": "PLA Basic", "remain": 30, "state": 11, "tag_uid": "B1", "tray_uuid": "UUID_BLUE_OLD", "tray_id_name": "A00-B09", "tray_weight": "1000"}
+    b_drop = {"id": "2", "tray_color": "", "tray_type": "", "state": 9, "tag_uid": "0000000000000000", "tray_uuid": "00000000000000000000000000000000"}
+    b_empty = {"id": "2", "tray_color": "", "tray_type": "", "state": 0}
+    b_new = {"id": "2", "tray_color": "0A2989FF", "tray_type": "PLA", "tray_sub_brands": "PLA Basic", "remain": 98, "state": 11, "tag_uid": "B2", "tray_uuid": "UUID_BLUE_NEW", "tray_id_name": "A00-B09", "tray_weight": "1000"}
+    sf6 = tmp_path / "snaps_lite_swap.json"
+    sf6.write_text(json.dumps([
+        _lite_snap("2026-12-09T00:00:00Z", "4", b_old),
+        _lite_snap("2026-12-09T01:00:00Z", "4", b_drop),
+        _lite_snap("2026-12-09T02:00:00Z", "4", b_old),
+        _lite_snap("2026-12-09T03:00:00Z", "4", b_drop),
+        _lite_snap("2026-12-09T04:00:00Z", "0", b_empty),
+        _lite_snap("2026-12-09T05:00:00Z", "4", b_new),
+    ]), encoding="utf-8")
+    rc, rec6 = _run_cli(["reconcile-history", "--file", str(inv6), "--snapshots-json", str(sf6)], capsys)
+    assert rc == 0
+    assert rec6["flagged_suspect_low_ids"] == []
+    assert rec6["dropout_counts_by_spool"] == {}
+    saved6 = json.loads(inv6.read_text(encoding="utf-8"))
+    assert saved6["spools"][0]["suspect_low"] is False
+    assert saved6["spools"][0]["rfid_dropout_count"] == 0
+    assert saved6["bay_state"]["A3"]["rfid_uuid"] == "UUID_BLUE_NEW"
