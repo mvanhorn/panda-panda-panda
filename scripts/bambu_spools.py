@@ -2733,12 +2733,26 @@ def cmd_reconcile_history(args: argparse.Namespace) -> Dict[str, Any]:
                             discovered_uuids.setdefault(sid, [])
                             if tr["rfid_uuid"] not in discovered_uuids[sid]:
                                 discovered_uuids[sid].append(tr["rfid_uuid"])
+                        # A physical RFID spool moved to this bay is no longer pending replacement in an old bay.
+                        if tr["rfid_uuid"]:
+                            for other_lbl in list(bay_last_rfid_phys):
+                                if other_lbl != label and bay_last_rfid_phys[other_lbl].get("phys_key") == phys_key:
+                                    del bay_last_rfid_phys[other_lbl]
                         # Retire the previous physical spool ONLY when replaced in the SAME bay (including across
                         # an intermediate empty-bay snapshot) by a DIFFERENT healthy physical spool of the same
-                        # record, provided the old UUID is not currently seated in another bay.
+                        # record, provided no other occupied bay still tracks the old physical spool.
                         prior_bay_rfid = bay_last_rfid_phys.get(label) or {}
                         prev_phys = prior_bay_rfid.get("phys_key")
                         prev_uuid = prior_bay_rfid.get("rfid_uuid")
+                        other_bay_tracks_prev = bool(
+                            prev_phys
+                            and any(
+                                other_lbl != label
+                                and trk.get("phys_key") == prev_phys
+                                and trk.get("mode") in ("rfid", "dropped_blank", "dropped_manual")
+                                for other_lbl, trk in bay_tracker.items()
+                            )
+                        )
                         if (
                             prior_bay_rfid.get("spool_id") == sid
                             and prev_phys
@@ -2747,6 +2761,7 @@ def cmd_reconcile_history(args: argparse.Namespace) -> Dict[str, Any]:
                             and tr["remain_grams"] is not None
                             and tr["remain_grams"] > low_g
                             and (not prev_uuid or prev_uuid not in snap_present_uuids)
+                            and not other_bay_tracks_prev
                         ):
                             retired_phys_keys.add(prev_phys)
                         bay_last_rfid_phys[label] = {

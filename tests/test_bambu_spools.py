@@ -981,3 +981,36 @@ def test_greptile_bay_intelligence_regressions(tmp_path: Path, capsys: pytest.Ca
     assert saved6["spools"][0]["suspect_low"] is False
     assert saved6["spools"][0]["rfid_dropout_count"] == 0
     assert saved6["bay_state"]["A3"]["rfid_uuid"] == "UUID_BLUE_NEW"
+
+    # 7. [4906978961] Moving a spool from A1 -> A2 (where it drops out twice) and inserting a new healthy spool
+    # into A1 while A2 is still dropped must NOT retire the moved spool or erase its warnings!
+    inv7 = tmp_path / "moved_spool_inv.json"
+    _run_cli(["add", "--file", str(inv7), "--code", "10601", "--qty", "2"], capsys)
+    snaps_move = [
+        {"observed_at": "2026-12-09T00:00:00Z", "ams_slots": [
+            {"slot": 1, "label": "A1", "present": True, "hex": "#0A2989", "type": "PLA", "sub_brand": "PLA Basic", "rfid_verified": True, "rfid_uuid": "UUID_MOVED", "remain_grams": 150.0, "remain_unknown": False},
+            {"slot": 2, "label": "A2", "present": False},
+        ]},
+        {"observed_at": "2026-12-09T01:00:00Z", "ams_slots": [
+            {"slot": 1, "label": "A1", "present": False},
+            {"slot": 2, "label": "A2", "present": True, "hex": "#0A2989", "type": "PLA", "sub_brand": "PLA Basic", "rfid_verified": True, "rfid_uuid": "UUID_MOVED", "remain_grams": 140.0, "remain_unknown": False},
+        ]},
+        {"observed_at": "2026-12-09T02:00:00Z", "ams_slots": [
+            {"slot": 1, "label": "A1", "present": False},
+            {"slot": 2, "label": "A2", "present": True, "hex": "#000000", "type": "", "state": 9, "rfid_verified": False, "needs_manual_assignment": True},
+        ]},
+        {"observed_at": "2026-12-09T03:00:00Z", "ams_slots": [
+            {"slot": 1, "label": "A1", "present": False},
+            {"slot": 2, "label": "A2", "present": True, "hex": "#0A2989", "type": "PLA", "sub_brand": "PLA Basic", "rfid_verified": True, "rfid_uuid": "UUID_MOVED", "remain_grams": 120.0, "remain_unknown": False},
+        ]},
+        {"observed_at": "2026-12-09T04:00:00Z", "ams_slots": [
+            {"slot": 1, "label": "A1", "present": True, "hex": "#0A2989", "type": "PLA", "sub_brand": "PLA Basic", "rfid_verified": True, "rfid_uuid": "UUID_FRESH_A1", "remain_grams": 990.0, "remain_unknown": False},
+            {"slot": 2, "label": "A2", "present": True, "hex": "#000000", "type": "", "state": 9, "rfid_verified": False, "needs_manual_assignment": True},
+        ]},
+    ]
+    sf7 = tmp_path / "snaps_move.json"
+    sf7.write_text(json.dumps(snaps_move), encoding="utf-8")
+    rc, rec7 = _run_cli(["reconcile-history", "--file", str(inv7), "--snapshots-json", str(sf7)], capsys)
+    assert rc == 0
+    assert rec7["dropout_counts_by_spool"]["bambu_10601"] == 2
+    assert "bambu_10601" in rec7["flagged_suspect_low_ids"]
