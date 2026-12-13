@@ -615,7 +615,9 @@ def _apply_level_metrics(
         return out
 
     loaded_remains = out.get("loaded_slot_remains")
-    if isinstance(loaded_remains, list) and loaded_remains:
+    # Use live multi-bay readings when at least one bay reports grams (or when multiple loaded bays include unknown readings);
+    # for a single loaded bay with remain_unknown=True ([None]), fall through to preserve saved manual/estimated remain_grams.
+    if isinstance(loaded_remains, list) and loaded_remains and not (len(loaded_remains) == 1 and loaded_remains[0] is None):
         n_loaded = len(loaded_remains)
         if any(v is None for v in loaded_remains):
             out["total_remain_grams"] = None

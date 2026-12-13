@@ -537,3 +537,18 @@ def test_greptile_low_spool_and_usage_regressions(
     assert rc == 0
     assert all(r["code"] != "10601" for r in low_r2["reorder_list"])
     assert "blue_old" in low_r2["replenished_low_ids"]
+
+    # 5. Saved manual/estimated low weight is PRESERVED when single loaded bay reports remain_unknown=True
+    inv_u = tmp_path / "saved_low_unknown_ams.json"
+    _run_cli(["add", "--file", str(inv_u), "--code", "10601", "--qty", "1", "--remain-grams", "50"], capsys)
+    ams_unk = _write_ams_status(
+        tmp_path / "ams_unk.json",
+        [
+            {"slot": 3, "label": "A3", "present": True, "hex": "#0A2989", "type": "PLA", "sub_brand": "", "rfid_verified": True, "remain_grams": None, "remain_unknown": True},
+        ],
+    )
+    rc, low_u = _run_cli(["low", "--file", str(inv_u), "--ams-status", str(ams_unk)], capsys)
+    assert rc == 0
+    assert [s["id"] for s in low_u["critical_spools"]] == ["bambu_10601"]
+    assert low_u["critical_spools"][0]["total_remain_grams"] == 50.0
+    assert [r["id"] for r in low_u["reorder_list"]] == ["bambu_10601"]
