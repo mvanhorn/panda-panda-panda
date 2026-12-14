@@ -2312,6 +2312,29 @@ def test_gcode_parser_h2d_incomplete_and_implausible_never_lower_runway(tmp_path
     assert rec_tiny.grams[2] >= res_tiny.grams_by_slot[2]
 
 
+def test_gcode_parser_counts_arc_fitting_g2_g3_extrusion() -> None:
+    mm_per_g = 1000.0 / (3.141592653589793 * (1.75 / 2.0) ** 2 * 1.26)
+    arc_gc = "\n".join([
+        "; filament_density: 1.26,1.26",
+        "; filament_diameter: 1.75,1.75",
+        ";VT0",
+        "M83",
+        f"G1 X50 Y50 E{80.0 * mm_per_g:.4f}",
+        "M620 S1A",
+        "T1",
+        f"G2 X60 Y60 I5 J0 E{12.0 * mm_per_g:.4f}",
+        f"G3 X50 Y50 I-5 J0 E{8.0 * mm_per_g:.4f}",
+        "M620 S255",
+    ])
+    parsed = bambu_preflight.parse_gcode_filament_grams(arc_gc)
+    assert parsed.complete is True
+    assert abs(parsed.grams_by_slot[1] - 80.0) <= 0.05
+    assert abs(parsed.grams_by_slot[2] - 20.0) <= 0.05
+    rec = bambu_preflight.reconcile_slot_grams({1: 80.0, 2: 20.0}, parsed)
+    assert rec.source == "slice_metadata"
+    assert rec.grams == {1: 80.0, 2: 20.0}
+
+
 def test_multi_plate_selection_rejects_ambiguity_and_selects_explicit_plate(tmp_path: Path) -> None:
     xml_two = """<config>
       <plate><metadata key="index" value="1" /><filament id="1" used_g="10.0" /></plate>

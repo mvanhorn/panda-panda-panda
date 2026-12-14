@@ -1191,3 +1191,59 @@ def test_log_usage_gcode_reconciliation_zero_slot_and_only_manual_slots(tmp_path
     assert rc3 == 0
     assert abs(hres["estimated_printed_grams_by_spool"]["bambu_10601"] - 12.0) <= 0.05
     assert abs(hres["estimated_printed_grams_by_spool"]["bambu_10100"] - 8.0) <= 0.05
+
+
+def test_greptile_regressions_rfid_dropout_deduction_and_mixed_known_unknown_verify_first(tmp_path: Path, capsys) -> None:
+    # 1. --only-manual-slots must NOT deduct a spool whose saved remain_source == 'rfid' even after live bay loses RFID
+    inv = tmp_path / "rfid_drop_inv.json"
+    _run_cli(["add", "--file", str(inv), "--code", "10601", "--qty", "1"], capsys)
+    # First sync while RFID is healthy -> sets remain_grams=480, remain_source='rfid' + saves bay_state['A3']
+    ams_ok = tmp_path / "ams_ok.json"
+    ams_ok.write_text(json.dumps({
+        "printer": {"model": "P2S", "state": "IDLE"},
+        "ams_slots": [
+            {"slot": 3, "label": "A3", "present": True, "hex": "#0A2989", "type": "PLA", "sub_brand": "PLA Basic", "rfid_verified": True, "rfid_uuid": "UUID_BLUE_1", "remain_grams": 480.0, "remain_unknown": False},
+        ],
+    }), encoding="utf-8")
+    rc, _ = _run_cli(["sync-ams", "--file", str(inv), "--ams-status", str(ams_ok)], capsys)
+    assert rc == 0
+
+    # Bay A3 loses RFID reading -> recovered via bay_memory with rfid_verified=False
+    ams_lost = tmp_path / "ams_lost.json"
+    ams_lost.write_text(json.dumps({
+        "printer": {"model": "P2S", "state": "FINISH"},
+        "ams_slots": [
+            {"slot": 3, "label": "A3", "present": True, "hex": "#000000", "type": "", "state": 9, "rfid_verified": False, "needs_manual_assignment": True},
+        ],
+    }), encoding="utf-8")
+    arch = tmp_path / "job.gcode.3mf"
+    with zipfile.ZipFile(arch, "w") as zf:
+        zf.writestr("Metadata/slice_info.config", '<config><plate><metadata key="index" value="1" /><filament id="3" type="PLA" color="#0A2989" used_g="20.0" /></plate></config>')
+
+    rc, res = _run_cli([
+        "log-usage",
+        "--file", str(inv),
+        "--from-3mf", str(arch),
+        "--ams-status", str(ams_lost),
+        "--only-manual-slots",
+    ], capsys)
+    assert rc == 0
+    assert res["deducted"] == []
+    assert any(s["slot"] == 3 and s["reason"] == "rfid_tracked_spool" for s in res["skipped"])
+    saved = json.loads(inv.read_text(encoding="utf-8"))
+    assert saved["spools"][0]["remain_grams"] == 480.0
+
+    # 2. Group with known low weight (100g) + unknown backup record must appear in verify_first (not silently disappear)
+    inv_mix = tmp_path / "mixed_unknown.json"
+    _run_cli(["add", "--file", str(inv_mix), "--id", "white_known", "--code", "10100", "--qty", "1", "--remain-grams", "100"], capsys)
+    _run_cli(["add", "--file", str(inv_mix), "--id", "white_unknown", "--code", "10100", "--qty", "1"], capsys)
+    rc, rec = _run_cli(["recommend-reorder", "--file", str(inv_mix)], capsys)
+    assert rc == 0
+    assert rec["required_reorders"] == []
+    assert any(
+        v["id"] in ("white_known", "white_unknown")
+        and v["action"] == "weigh_or_eyeball"
+        and v["reason"] == "low_known_with_unknown_backup"
+        and v["total_remain_grams"] == 100.0
+        for v in rec["verify_first"]
+    )

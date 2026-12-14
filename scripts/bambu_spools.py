@@ -2490,12 +2490,13 @@ def _build_reorder_recommendations(
                 included_catalog_ids.add(cat_id)
             continue
 
-        if has_unflagged_unknown_on_hand and known_total == 0.0:
+        if has_unflagged_unknown_on_hand and known_total <= role_threshold:
+            verify_reason = "unknown_remaining_weight" if known_total == 0.0 else "low_known_with_unknown_backup"
             verify_first.append(
                 dict(
                     base_item,
                     action="weigh_or_eyeball",
-                    reason="unknown_remaining_weight",
+                    reason=verify_reason,
                 )
             )
             if cat_id:
@@ -2969,7 +2970,7 @@ def cmd_log_usage(args: argparse.Namespace) -> Dict[str, Any]:
                             continue
                         matched = candidates[0]
 
-                if only_manual_slots and live_slot is None and matched.get("remain_source") == "rfid":
+                if only_manual_slots and matched.get("remain_source") == "rfid":
                     skipped.append({
                         "slot": slot_num,
                         "spool_id": matched["id"],

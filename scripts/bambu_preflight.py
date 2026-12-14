@@ -355,7 +355,7 @@ _RE_TOOL_CMD = re.compile(r"^T(\d+)(?:\s|$)", re.IGNORECASE)
 _RE_M82_CMD = re.compile(r"^M82(?:\s|$)", re.IGNORECASE)
 _RE_M83_CMD = re.compile(r"^M83(?:\s|$)", re.IGNORECASE)
 _RE_G92_CMD = re.compile(r"^G92(?:\s+|$)(.*)$", re.IGNORECASE)
-_RE_G01_CMD = re.compile(r"^G0?1(?:\s+|$)(.*)$", re.IGNORECASE)
+_RE_EXT_MOVE_CMD = re.compile(r"^G0?[0-35](?:\s+|$)(.*)$", re.IGNORECASE)
 _RE_E_PARAM = re.compile(r"(?:^|\s)E([+-]?(?:\d+\.?\d*|\.\d+))(?=\s|$)", re.IGNORECASE)
 _RE_FLOAT_TOKEN = re.compile(r"[+-]?(?:\d+\.?\d*|\.\d+)")
 
@@ -529,9 +529,9 @@ def parse_gcode_filament_grams(gcode_source: Union[str, Iterable[str]]) -> Gcode
             observed_tools.add(t_idx)
             continue
 
-        m_g01 = _RE_G01_CMD.match(code)
-        if m_g01:
-            m_e = _RE_E_PARAM.search(m_g01.group(1))
+        m_move = _RE_EXT_MOVE_CMD.match(code)
+        if m_move:
+            m_e = _RE_E_PARAM.search(m_move.group(1))
             if not m_e:
                 continue
             e_val = float(m_e.group(1))
