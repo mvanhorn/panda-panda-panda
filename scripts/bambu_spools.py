@@ -1299,12 +1299,17 @@ def _extract_ams_bays(
         raw_tag_supplied = "tag_uid" in raw and raw.get("tag_uid") is not None
         raw_uuid_supplied = "tray_uuid" in raw and raw.get("tray_uuid") is not None
         if raw_tag_supplied:
+            if not rfid_tag_uid:
+                rfid_uuid = None
+                tray_id_name = None
             rfid_verified = bool(raw.get("rfid_verified", False) and rfid_tag_uid)
         elif raw_uuid_supplied:
             rfid_verified = bool(raw.get("rfid_verified", False) and (rfid_uuid or tray_id_name))
         else:
             rfid_verified = bool(raw.get("rfid_verified", False))
         src = str(raw.get("slot_assignment_source") or ("rfid" if rfid_verified else "manual"))
+        if not rfid_verified and src == "rfid":
+            src = "manual"
         assigned.append({
             "slot": slot_num,
             "label": label,
@@ -1331,7 +1336,7 @@ def _find_matching_spools_for_slot(
     include_empty: bool = True,
 ) -> List[Dict[str, Any]]:
     """Return all compatible matching spools for a slot (exact RFID UUID first, then hex+sub-material)."""
-    s_uuid = _clean_rfid_id(slot.get("rfid_uuid"))
+    s_uuid = _clean_rfid_id(slot.get("rfid_uuid")) if slot.get("rfid_verified", True) else None
     if s_uuid:
         uuid_hits = [
             sp for sp in spools
@@ -3145,6 +3150,9 @@ def _parse_snapshot_trays(snap: Dict[str, Any]) -> Tuple[str, str, List[Dict[str
             raw_tag_supplied = "tag_uid" in slot and slot.get("tag_uid") is not None
             raw_uuid_supplied = "tray_uuid" in slot and slot.get("tray_uuid") is not None
             if raw_tag_supplied:
+                if not rfid_tag_uid:
+                    rfid_uuid = None
+                    tray_id_name = None
                 rfid_verified = bool(present and mat and rfid_tag_uid)
             elif raw_uuid_supplied:
                 rfid_verified = bool(present and mat and (rfid_uuid or tray_id_name))
@@ -3288,6 +3296,9 @@ def _parse_snapshot_trays(snap: Dict[str, Any]) -> Tuple[str, str, List[Dict[str
                 except (TypeError, ValueError):
                     remain_g = None
             if raw_tag_supplied:
+                if not rfid_tag_uid:
+                    rfid_uuid = None
+                    tray_id_name = None
                 has_rfid = bool(present and mat and norm_hex and rfid_tag_uid)
             else:
                 has_rfid = bool(present and mat and norm_hex and (rfid_uuid or tray_id_name))

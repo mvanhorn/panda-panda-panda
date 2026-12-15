@@ -265,6 +265,9 @@ def normalize_printer_status(raw: Dict[str, Any], printer: Optional[str] = None)
                 # Bambu Studio (DevFilaSystem::IsBBL_Filament) treats tag_uid as authoritative:
                 # an explicitly supplied empty/all-zero tag_uid means no RFID tag was read, even when
                 # tray_is_bbl_bits or stale tray_uuid/tray_id_name remain.
+                if not rfid_tag_uid:
+                    rfid_uuid = None
+                    tray_id_name = None
                 rfid_verified = bool(present and tray_type and rfid_tag_uid)
             elif ("tray_uuid" in tray) or ("tray_id_name" in tray):
                 rfid_verified = bool(present and tray_type and (rfid_uuid or tray_id_name))

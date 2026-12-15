@@ -419,3 +419,96 @@ def test_numeric_and_string_zero_tray_weight_and_spools_history_compatibility() 
         }
     )
     assert not unassigned and assigned[0]["rfid_verified"] is False
+
+
+def test_zero_tag_uid_clears_stale_uuid_so_spool_matching_uses_assigned_color(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import bambu_preflight
+    import bambu_spools
+
+    # Own both White (tagged with old UUID) and Black (no UUID).
+    inv = tmp_path / "inv.json"
+    assert bambu_spools.main(["add", "--file", str(inv), "--code", "10100", "--qty", "1"]) == 0  # Jade White #FFFFFF
+    assert bambu_spools.main(["add", "--file", str(inv), "--code", "10101", "--qty", "1"]) == 0  # Black #000000
+    capsys.readouterr()
+    data = json.loads(inv.read_text(encoding="utf-8"))
+    for sp in data["spools"]:
+        if sp["id"] == "bambu_10100":
+            sp["rfid_uuids"] = ["B81E857C52284EF185FFB3D14C9D62D8"]
+    inv.write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+    # Preflight clears stale rfid_uuid/tray_id_name when tag_uid is explicitly all-zeros.
+    raw = _a1_raw_status()
+    raw["ams"]["ams"]["ams"][0]["tray"][0].update(
+        {
+            "tray_color": "000000FF",
+            "tray_type": "PLA",
+            "tag_uid": "0000000000000000",
+            "tray_uuid": "B81E857C52284EF185FFB3D14C9D62D8",
+            "tray_id_name": "A00-W01",
+        }
+    )
+    norm = bambu_preflight.normalize_printer_status(raw)
+    a1 = norm["ams_slots"][0]
+    assert (a1["rfid_verified"], a1["rfid_uuid"], a1["tray_id_name"]) == (False, None, None)
+
+    # Even if a mixed-format payload supplies raw zero tag_uid + stale tray_uuid directly to bambu_spools,
+    # palette and sync-ams match Black (#000000), NOT the stale White UUID.
+    mixed_status = {
+        "ams_slots": [
+            {
+                "slot": 1,
+                "label": "A1",
+                "present": True,
+                "hex": "#000000",
+                "type": "PLA",
+                "sub_brand": "PLA Basic",
+                "state": 3,
+                "rfid_verified": True,
+                "slot_assignment_source": "rfid",
+                "tag_uid": "0000000000000000",
+                "tray_uuid": "B81E857C52284EF185FFB3D14C9D62D8",
+                "tray_id_name": "A00-W01",
+                "remain_grams": None,
+                "remain_unknown": True,
+            }
+        ]
+    }
+    status_file = tmp_path / "mixed_status.json"
+    status_file.write_text(json.dumps(mixed_status), encoding="utf-8")
+
+    assigned, unassigned, _ = bambu_spools._extract_ams_bays(mixed_status)
+    assert not unassigned
+    assert assigned[0]["rfid_verified"] is False
+    assert assigned[0]["rfid_uuid"] is None
+    assert assigned[0]["tray_id_name"] is None
+    assert assigned[0]["slot_assignment_source"] == "manual"
+
+    # Also verify _find_matching_spools_for_slot ignores rfid_uuid whenever rfid_verified is False.
+    direct_slot = {
+        "slot": 1,
+        "label": "A1",
+        "hex": "#000000",
+        "material": "PLA Basic",
+        "rfid_verified": False,
+        "rfid_uuid": "B81E857C52284EF185FFB3D14C9D62D8",
+    }
+    matched = bambu_spools._match_slot_to_spool(direct_slot, data["spools"])
+    assert matched is not None and matched["id"] == "bambu_10101"
+
+    # Raw history snapshot with zero tag_uid also clears stale rfid_uuid so history does not attach it.
+    _, _, hist_trays = bambu_spools._parse_snapshot_trays({"observed_at": "2026-12-14T00:00:00Z", "raw": raw})
+    assert hist_trays[0]["rfid_uuid"] is None and hist_trays[0]["tray_id_name"] is None
+
+    # End-to-end palette and sync-ams match Black (bambu_10101), not White, and save Black in bay_state.
+    assert bambu_spools.main(["palette", "--file", str(inv), "--ams-status", str(status_file)]) == 0
+    pal_out = json.loads(capsys.readouterr().out)
+    assert pal_out["loaded_slots"][0]["spool_id"] == "bambu_10101"
+
+    assert bambu_spools.main(["sync-ams", "--file", str(inv), "--ams-status", str(status_file)]) == 0
+    sync_out = json.loads(capsys.readouterr().out)
+    assert sync_out["loaded_slots"][0]["spool_id"] == "bambu_10101"
+    saved = json.loads(inv.read_text(encoding="utf-8"))
+    assert saved["bay_state"]["A1"]["spool_id"] == "bambu_10101"
+    assert saved["bay_state"]["A1"].get("rfid_uuid") is None
