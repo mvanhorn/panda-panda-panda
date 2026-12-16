@@ -2004,6 +2004,26 @@ def test_guide_build_stopmotion_encoders_mixed_dims_and_ffprobe(
         "avg_photos_per_shot": 2.0,
     }
     assert any("Low stop-motion frame density" in w for w in res_ff.get("warnings") or [])
+
+    # Opening action shot (e.g. pause_insert before parts_flatlay) MUST warn when <3 unique photos,
+    # while parts_flatlay itself is exempt by kind/id regardless of position.
+    pause_first_spec = {
+        "fps": 24,
+        "width": 320,
+        "shots": [
+            {"id": "pause_insert_1", "kind": "pause_insert", "chapter": "Pause Insert", "frames": [{"path": f_land.name, "hold_frames": 6}]},
+            {"id": "parts_flatlay", "kind": "flatlay", "chapter": "Parts", "frames": [{"path": f_port.name, "hold_frames": 6}]},
+            {"id": "step_1_glue_sweep", "kind": "glue_sweep", "chapter": "1A Glue", "frames": [{"path": f_land.name, "hold_frames": 4}, {"path": f_port.name, "hold_frames": 4}, {"path": f_odd.name, "hold_frames": 4}]},
+            {"id": "step_1_piece_drop", "kind": "piece_drop", "chapter": "1B Drop", "frames": [{"path": f_land.name, "hold_frames": 4}, {"path": f_port.name, "hold_frames": 4}, {"path": f_jpg.name, "hold_frames": 4}]},
+        ],
+    }
+    res_pause = bambu_guide.build_stopmotion(
+        pause_first_spec, tmp_path / "pause_first.mp4", encoder="ffmpeg", base_dir=tmp_path
+    )
+    assert res_pause["verdict"] == "OK"
+    pause_warns = " ".join(res_pause.get("warnings") or [])
+    assert "Pause Insert" in pause_warns
+    assert "Parts" not in pause_warns
     assert res_ff["width"] == 320
     assert res_ff["height"] == 200
     assert res_ff["chapters"][0]["frame"] == 0

@@ -2338,13 +2338,19 @@ def _validate_stopmotion_spec(
             "or pass --allow-slideshow to override."
         )
 
+    static_bookend_kinds = frozenset({"flatlay", "parts_flatlay", "intro", "finished_hero"})
+    static_bookend_ids = frozenset({"parts_flatlay", "parts", "flatlay", "intro", "finished_hero", "hero"})
     warnings: List[str] = []
     if len(norm_shots) >= 2:
-        sparse_shots = [
-            norm_shots[idx]["chapter"]
-            for idx, count in enumerate(per_shot_unique)
-            if count < 3 and not (idx == 0 and len(norm_shots) >= 3)
-        ]
+        sparse_shots = []
+        for idx, count in enumerate(per_shot_unique):
+            if count >= 3:
+                continue
+            raw_kind = str(raw_shots[idx].get("kind") or "").strip().lower()
+            shot_id = str(norm_shots[idx]["id"]).strip().lower()
+            if raw_kind in static_bookend_kinds or shot_id in static_bookend_ids:
+                continue
+            sparse_shots.append(norm_shots[idx]["chapter"])
         if sparse_shots:
             warnings.append(
                 "Low stop-motion frame density (<3 unique photos) in shots: "
