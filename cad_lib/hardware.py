@@ -525,7 +525,7 @@ def windup_walker_cavity(
         apex_z = top_contact_z
         pts.append((0.0, top_contact_z))
 
-    cavity = m3d.Manifold.revolve(m3d.CrossSection([pts]), circular_segments=segments)
+    cavity = m3d.Manifold.revolve(m3d.CrossSection([pts]), segments)
 
     # Subtract inward-projecting vertical friction ribs from the cavity cutter so they remain solid inside the shell.
     # Rib total radial projection from the cleared cavity wall = radial_clearance_mm + rib_interference_mm.
