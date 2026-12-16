@@ -92,6 +92,19 @@ def _exact_chord_bounds_circular(
         z_star = -(a * b) / (a * a + 1.0)
         if za < z_star < zb:
             candidates.append(z_star)
+        if za < 0.0 < zb:
+            candidates.append(0.0)
+        # Exact stationary point(s) of sagitta s(z) = r(z) - sqrt(r(z)^2 - (pocket_r^2 - z^2)):
+        # (a^2 + 1) * z^2 + 2*a*b*z + a^2 * pocket_r^2 = 0
+        qa = a * a + 1.0
+        qb = 2.0 * a * b
+        qc = a * a * pocket_r * pocket_r
+        disc = qb * qb - 4.0 * qa * qc
+        if disc >= 0.0:
+            sq = math.sqrt(disc)
+            for z_sag in ((-qb + sq) / (2.0 * qa), (-qb - sq) / (2.0 * qa)):
+                if za < z_sag < zb:
+                    candidates.append(z_sag)
         for zc in candidates:
             rc = a * zc + b
             hc2 = max(0.0, pocket_r * pocket_r - zc * zc)

@@ -171,6 +171,7 @@ def test_radial_magnet_pocket_beveled_profile_and_boss() -> None:
     assert boss is None
     assert meta["r_outer_min_chord_mm"] == pytest.approx(23.6, abs=0.05)
     assert meta["r_bottom_mm"] == pytest.approx(20.4, abs=0.05)
+    assert meta["sagitta_mm"] == pytest.approx(0.20, abs=0.01)
     assert meta["remaining_inner_wall_mm"] >= 1.2
 
     collar = m3d.Manifold.cylinder(10.0, 23.6, 24.6, 48).translate((0.0, 0.0, -5.0))
