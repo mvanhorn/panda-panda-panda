@@ -2516,3 +2516,241 @@ def test_guide_render_html_max_embed_bytes_cap_and_fallbacks(tmp_path: Path) -> 
             assert "data:video/mp4;base64," in txt
             assert 'type="video/mp4"' in txt
             assert "data:video/webm;base64," not in txt
+
+
+def _make_cylinder_stl(path: Path, radius: float, height: float, segments: int = 24, z0: float = 0.0) -> Path:
+    """Write a watertight binary STL cylinder centered on XY=(0,0) from z0 to z0+height."""
+    import math as _math
+    tris = []
+    ring_bot = [(radius * _math.cos(2.0 * _math.pi * i / segments), radius * _math.sin(2.0 * _math.pi * i / segments), z0) for i in range(segments)]
+    ring_top = [(x, y, z0 + height) for x, y, _ in ring_bot]
+    c_bot = (0.0, 0.0, z0)
+    c_top = (0.0, 0.0, z0 + height)
+    for i in range(segments):
+        j = (i + 1) % segments
+        tris.append((c_bot, ring_bot[j], ring_bot[i]))
+        tris.append((c_top, ring_top[i], ring_top[j]))
+        tris.append((ring_bot[i], ring_bot[j], ring_top[j]))
+        tris.append((ring_bot[i], ring_top[j], ring_top[i]))
+    header = b"test_cyl".ljust(80, b"\x00")
+    out = bytearray(header)
+    out.extend(struct.pack("<I", len(tris)))
+    for a, b, c in tris:
+        out.extend(struct.pack("<3f3f3f3fH", 0.0, 0.0, 1.0, *a, *b, *c, 0))
+    path.write_bytes(bytes(out))
+    return path
+
+
+def test_assemble_check_strips_bed_offsets_and_catches_v3_badge_failures(tmp_path: Path) -> None:
+    import math as _math
+
+    # Build a multi-object .3mf with non-zero bed layout offsets matching King Crunch v3's geometry
+    body_stl = _make_cylinder_stl(tmp_path / "body.stl", radius=20.0, height=48.0)
+    badge_stl = _make_cylinder_stl(tmp_path / "badge.stl", radius=16.0, height=5.2)  # 32mm diameter circular badge
+    spinner_stl = _make_cylinder_stl(tmp_path / "spinner.stl", radius=18.0, height=8.0)
+
+    manifest = {
+        "preset": "0.20mm Standard @BBL P2S",
+        "objects": [
+            {"name": "KingCrunch_Body", "extruder": 3, "transform": "1 0 0 0 1 0 0 0 1 46 214 0", "parts": [{"name": "body", "source": str(body_stl), "extruder": 3}]},
+            {"name": "Badge_Left", "extruder": 4, "transform": "1 0 0 0 1 0 0 0 1 34 22 0", "parts": [{"name": "b1", "source": str(badge_stl), "extruder": 4}]},
+            {"name": "Badge_Center", "extruder": 2, "transform": "1 0 0 0 1 0 0 0 1 78 22 0", "parts": [{"name": "b2", "source": str(badge_stl), "extruder": 2}]},
+            {"name": "Badge_Right", "extruder": 3, "transform": "1 0 0 0 1 0 0 0 1 122 22 0", "parts": [{"name": "b3", "source": str(badge_stl), "extruder": 3}]},
+            {"name": "PhantomOrbit_Extra", "extruder": 3, "transform": "1 0 0 0 1 0 0 0 1 180 80 0", "parts": [{"name": "sp", "source": str(spinner_stl), "extruder": 3}]},
+        ],
+    }
+    packed = tmp_path / "combo.3mf"
+    assert _pack_helper(tmp_path, manifest, packed)["verdict"] == "PROCEED"
+
+    def _badge_pose(inst_id: str, obj_name: str, deg: float, r_mount: float = 24.6, z_mount: float = 13.6) -> dict:
+        rad = _math.radians(deg - 90.0)
+        return {
+            "instance_id": inst_id,
+            "object": obj_name,
+            "rotate_deg": [90.0, 0.0, deg],
+            "translate": [r_mount * _math.cos(rad), r_mount * _math.sin(rad), z_mount],
+        }
+
+    # Failing v3 poses: 32mm badges at -38, 0, +38 deg collide on adjacent pairs (0/-38 and 0/+38) AND block -Y face zone
+    bad_poses = {
+        "exclude": ["PhantomOrbit_*"],
+        "poses": [
+            {"instance_id": "body", "object": "KingCrunch_Body", "translate": [0, 0, 0], "rotate_deg": [0, 0, 0]},
+            _badge_pose("badge_left", "Badge_Left", -38.0),
+            _badge_pose("badge_center", "Badge_Center", 0.0),
+            _badge_pose("badge_right", "Badge_Right", 38.0),
+        ],
+        "allowed_contacts": [["body", "badge_left"], ["body", "badge_center"], ["body", "badge_right"]],
+        "no_occlude_zones": [
+            {"name": "face_smile", "box_mm": [[-12.0, -21.0, 22.5], [12.0, -17.0, 40.5]], "facing": "-Y", "protect_from": ["badge_*"]},
+        ],
+    }
+    bad_poses_path = tmp_path / "bad_poses.json"
+    bad_poses_path.write_text(json.dumps(bad_poses, indent=2), encoding="utf-8")
+
+    bad_res = bambu_cad_preview.assemble_check(
+        packed,
+        bad_poses_path,
+        out_png=tmp_path / "bad_asm.png",
+        receipt_path=tmp_path / "bad_asm_receipt.json",
+        min_clearance_mm=0.5,
+        hardware=["windup_walking_small"],
+    )
+    assert bad_res["verdict"] == "FAIL"
+    assert bad_res["png_generated"] is True and (tmp_path / "bad_asm.png").is_file()
+    pair_map = {tuple(p["pair"]): p["status"] for p in bad_res["pair_checks"]}
+    assert pair_map[("badge_center", "badge_left")] == "collision"
+    assert pair_map[("badge_center", "badge_right")] == "collision"
+    assert pair_map[("badge_left", "badge_right")] == "clear"
+    assert any(o["instance_id"] == "badge_center" and o["zone"] == "face_smile" for o in bad_res["occlusions"])
+    assert bad_res["assembled_height_mm"] == pytest.approx(50.4, abs=3.0)
+
+    # Clean poses: place badges well separated around the waist (0, 120, -120 deg) and below Z=22.5 face zone -> OK!
+    small_badge_stl = _make_cylinder_stl(tmp_path / "small_badge.stl", radius=8.0, height=4.0)
+    clean_manifest = {
+        "preset": "0.20mm Standard @BBL P2S",
+        "objects": [
+            {"name": "KingCrunch_Body", "extruder": 3, "transform": "1 0 0 0 1 0 0 0 1 46 214 0", "parts": [{"name": "body", "source": str(body_stl), "extruder": 3}]},
+            {"name": "Badge_Left", "extruder": 4, "transform": "1 0 0 0 1 0 0 0 1 34 22 0", "parts": [{"name": "b1", "source": str(small_badge_stl), "extruder": 4}]},
+            {"name": "Badge_Center", "extruder": 2, "transform": "1 0 0 0 1 0 0 0 1 78 22 0", "parts": [{"name": "b2", "source": str(small_badge_stl), "extruder": 2}]},
+            {"name": "Badge_Right", "extruder": 3, "transform": "1 0 0 0 1 0 0 0 1 122 22 0", "parts": [{"name": "b3", "source": str(small_badge_stl), "extruder": 3}]},
+        ],
+    }
+    clean_packed = tmp_path / "clean.3mf"
+    assert _pack_helper(tmp_path, clean_manifest, clean_packed)["verdict"] == "PROCEED"
+    clean_poses = {
+        "poses": [
+            {"instance_id": "body", "object": "KingCrunch_Body", "translate": [0, 0, 0], "rotate_deg": [0, 0, 0]},
+            _badge_pose("badge_left", "Badge_Left", -60.0, r_mount=21.0, z_mount=11.0),
+            _badge_pose("badge_center", "Badge_Center", 0.0, r_mount=21.0, z_mount=11.0),
+            _badge_pose("badge_right", "Badge_Right", 60.0, r_mount=21.0, z_mount=11.0),
+        ],
+        "allowed_contacts": [["body", "badge_left"], ["body", "badge_center"], ["body", "badge_right"]],
+        "no_occlude_zones": [
+            {"name": "face_smile", "box_mm": [[-12.0, -21.0, 22.5], [12.0, -17.0, 40.5]], "facing": "-Y", "protect_from": ["badge_*"]},
+        ],
+    }
+    clean_poses_path = tmp_path / "clean_poses.json"
+    clean_poses_path.write_text(json.dumps(clean_poses, indent=2), encoding="utf-8")
+    clean_res = bambu_cad_preview.assemble_check(
+        clean_packed,
+        clean_poses_path,
+        out_png=tmp_path / "clean_asm.png",
+        receipt_path=tmp_path / "clean_asm_receipt.json",
+        min_clearance_mm=0.5,
+        hardware=["windup_walking_small"],
+    )
+    assert clean_res["verdict"] == "OK", clean_res
+    assert clean_res["collisions"] == []
+    assert clean_res["occlusions"] == []
+
+    # Fail-closed validation: unmatched protect_from pattern and unposed object both raise ValueError
+    unmatched_poses = dict(clean_poses)
+    unmatched_poses["no_occlude_zones"] = [
+        {"name": "face", "box_mm": [[-10, -21, 22], [10, -17, 40]], "facing": "-Y", "protect_from": ["nonexistent_*"]},
+    ]
+    unmatched_path = tmp_path / "unmatched.json"
+    unmatched_path.write_text(json.dumps(unmatched_poses), encoding="utf-8")
+    with pytest.raises(ValueError, match="matched zero posed instances"):
+        bambu_cad_preview.assemble_check(clean_packed, unmatched_path, render_png=False)
+
+    missing_excl_poses = dict(bad_poses)
+    missing_excl_poses.pop("exclude")
+    missing_excl_path = tmp_path / "missing_excl.json"
+    missing_excl_path.write_text(json.dumps(missing_excl_poses), encoding="utf-8")
+    with pytest.raises(ValueError, match="neither posed nor excluded"):
+        bambu_cad_preview.assemble_check(packed, missing_excl_path, render_png=False)
+
+
+def test_inspect_hardware_height_and_profile_conflict(tmp_path: Path) -> None:
+    tall_stl = _make_box_stl(tmp_path / "tall.stl", 30.0, 30.0, 72.0)
+    short_stl = _make_box_stl(tmp_path / "short.stl", 30.0, 30.0, 48.0)
+
+    # 72mm shell fails hardware_height under windup_walking_small (max 52mm)
+    r_tall = bambu_cad_preview.inspect_cad(
+        tall_stl, profile="simple-block", render_png=False, receipt_path=tmp_path / "tall.json", hardware=["windup_walking_small"]
+    )
+    assert r_tall["verdict"] == "BLOCKED"
+    assert any(f["rule"] == "hardware_height" for f in r_tall["findings"])
+
+    # Combining detailed-character (>=70mm) with windup_walking_small (<=52mm) raises profile_conflict
+    r_conflict = bambu_cad_preview.inspect_cad(
+        short_stl, profile="detailed-character", render_png=False, receipt_path=tmp_path / "conflict.json", hardware=["windup_walking_small"]
+    )
+    assert r_conflict["verdict"] == "BLOCKED"
+    assert any(f["rule"] == "profile_conflict" for f in r_conflict["findings"])
+
+    # 48mm shell with simple-block passes windup_walking_small height cap cleanly
+    r_ok = bambu_cad_preview.inspect_cad(
+        short_stl, profile="simple-block", render_png=False, receipt_path=tmp_path / "short.json", hardware=["windup_walking_small"]
+    )
+    assert r_ok["verdict"] == "PASS", r_ok
+
+
+def test_slice_gate_hardware_weight_budget_and_assembly_receipt(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("PPP_HOME", str(tmp_path / "ppp_home"))
+    shell_stl = _make_box_stl(tmp_path / "shell.stl", 30.0, 30.0, 46.0)
+    packed = tmp_path / "shell.3mf"
+    manifest = {
+        "preset": "0.20mm Standard @BBL P2S",
+        "objects": [
+            {"name": "Shell", "extruder": 1, "transform": "1 0 0 0 1 0 0 0 1 120 120 0", "parts": [{"name": "s", "source": str(shell_stl), "extruder": 1}]}
+        ],
+    }
+    assert _pack_helper(tmp_path, manifest, packed)["verdict"] == "PROCEED"
+    cad_rcpt = tmp_path / "cad-preview-receipt.json"
+    bambu_cad_preview.inspect_cad(packed, profile="simple-block", render_png=True, receipt_path=cad_rcpt, hardware=["windup_walking_small"])
+
+    def _run_mock(out_sub: str, weight_g: float | None, object_count: int, **extra_kwargs):
+        out_dir = tmp_path / out_sub
+        out_dir.mkdir(parents=True, exist_ok=True)
+        res_json = out_dir / "result.json"
+        res_json.write_text(json.dumps({"return_code": 0, "warning_message": "", "error_string": "", "sliced_plates": [{"index": 1, "prediction": 1800, "weight": weight_g, "filaments": [{"id": 1, "used_g": weight_g or 0.0}]}]}), encoding="utf-8")
+        objs_xml = "".join(f'<object identify_id="{i}" name="Obj{i}" skipped="false"/>' for i in range(1, object_count + 1))
+        si_xml = f'<?xml version="1.0" encoding="UTF-8"?><config><plate><metadata key="index" value="1"/>{objs_xml}</plate></config>'
+        exported = out_dir / "shell.gcode.3mf"
+        with zipfile.ZipFile(exported, "w") as zf:
+            zf.writestr("Metadata/slice_info.config", si_xml)
+            zf.writestr("Metadata/plate_1.png", b"\x89PNG\r\n\x1a\n" + b"\x00" * 32)
+        return bambu_slice_gate.run_slice_gate(
+            input_path=packed,
+            output_dir=out_dir,
+            export_name="shell.gcode.3mf",
+            cad_receipt=cad_rcpt,
+            mock_result_json=res_json,
+            **extra_kwargs,
+        )
+
+    # Single-object 46g shell blocks under windup_walking_small (max 20g)
+    r_heavy = _run_mock("heavy", 46.0, 1, hardware=["windup_walking_small"])
+    assert r_heavy["verdict"] == "BLOCKED"
+    assert any("exceeds hardware max_shell_weight_g 20.0g" in b for b in r_heavy["blockers"])
+
+    # Single-object 18g shell passes cleanly
+    r_light = _run_mock("light", 18.0, 1, hardware=["windup_walking_small"])
+    assert r_light["verdict"] == "PROCEED", r_light
+
+    # Multi-object combo plate cannot certify single-shell hardware weight without isolated slice
+    r_combo = _run_mock("combo", 18.0, 2, hardware=["windup_walking_small"])
+    assert r_combo["verdict"] == "BLOCKED"
+    assert any("object_count=2" in b for b in r_combo["blockers"])
+
+    # Missing weight_g fails closed when weight budget is active
+    r_missing = _run_mock("missing_w", None, 1, max_weight_g=25.0)
+    assert r_missing["verdict"] == "BLOCKED"
+    assert any("missing or invalid" in b for b in r_missing["blockers"])
+
+    # Assembly receipt verification: FAIL receipt blocks, valid OK receipt passes, mutated poses JSON blocks
+    poses_path = tmp_path / "shell_poses.json"
+    poses_path.write_text(json.dumps({"poses": [{"instance_id": "shell", "object": "Shell", "translate": [0, 0, 0], "rotate_deg": [0, 0, 0]}]}), encoding="utf-8")
+    asm_rcpt = tmp_path / "assembly-check-receipt.json"
+    asm_ok = bambu_cad_preview.assemble_check(packed, poses_path, render_png=False, receipt_path=asm_rcpt, hardware=["windup_walking_small"])
+    assert asm_ok["verdict"] == "OK"
+    r_asm_ok = _run_mock("asm_ok", 18.0, 1, hardware=["windup_walking_small"], assembly_receipt=asm_rcpt)
+    assert r_asm_ok["verdict"] == "PROCEED", r_asm_ok
+
+    # Mutating poses.json after receipt generation invalidates poses_sha256 -> BLOCKED
+    poses_path.write_text(json.dumps({"poses": [{"instance_id": "shell", "object": "Shell", "translate": [1, 0, 0], "rotate_deg": [0, 0, 0]}]}), encoding="utf-8")
+    r_asm_stale = _run_mock("asm_stale", 18.0, 1, hardware=["windup_walking_small"], assembly_receipt=asm_rcpt)
+    assert r_asm_stale["verdict"] == "BLOCKED"
+    assert any("poses_sha256 mismatch" in b for b in r_asm_stale["blockers"])
