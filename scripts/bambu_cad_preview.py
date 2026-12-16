@@ -1473,7 +1473,7 @@ def _load_3mf_scene(path: Path, apply_build_transform: bool = True) -> Dict[str,
             return collected
 
         identity_tf = _parse_transform(None)
-        for oid, item_tf in build_items:
+        for build_idx, (oid, item_tf) in enumerate(build_items):
             obj_default_ext = object_extruders.get(oid, 1)
             root_tf = item_tf if apply_build_transform else identity_tf
             parts = resolve_parts(oid, "3D/3dmodel.model", oid, root_tf, obj_default_ext, frozenset())
@@ -1481,6 +1481,7 @@ def _load_3mf_scene(path: Path, apply_build_transform: bool = True) -> Dict[str,
                 scene_objects.append(
                     {
                         "id": oid,
+                        "build_index": build_idx,
                         "name": object_names.get(oid, f"object_{oid}"),
                         "parts": parts,
                     }
@@ -2109,7 +2110,7 @@ def _resolve_hardware_height_cap(
         max_h = cad_spec.get("max_shell_height_mm")
         if max_h is not None:
             max_h_f = float(max_h)
-            if max_h_f <= 0:
+            if not math.isfinite(max_h_f) or max_h_f <= 0.0:
                 raise ValueError(f"Hardware {raw!r} has invalid max_shell_height_mm={max_h!r}")
             caps.append(max_h_f)
         resolved.append(
@@ -2776,6 +2777,45 @@ def _triangle_triangle_dist(
     return math.sqrt(max(0.0, best))
 
 
+def _connected_component_sample_points(
+    verts: Sequence[Tuple[float, float, float]],
+    faces: Sequence[Tuple[int, int, int]],
+) -> List[Tuple[float, float, float]]:
+    """Return one representative vertex from each connected triangle component so buried sub-solids cannot escape containment checks."""
+    if not verts or not faces:
+        return []
+    adj: Dict[int, List[int]] = defaultdict(list)
+    used_verts: List[int] = []
+    seen_in_faces: set = set()
+    for a, b, c in faces:
+        adj[a].append(b)
+        adj[a].append(c)
+        adj[b].append(a)
+        adj[b].append(c)
+        adj[c].append(a)
+        adj[c].append(b)
+        for idx in (a, b, c):
+            if idx not in seen_in_faces:
+                seen_in_faces.add(idx)
+                used_verts.append(idx)
+
+    visited: set = set()
+    samples: List[Tuple[float, float, float]] = []
+    for start in used_verts:
+        if start in visited:
+            continue
+        samples.append(verts[start])
+        q = deque([start])
+        visited.add(start)
+        while q:
+            cur = q.popleft()
+            for nxt in adj.get(cur, ()):
+                if nxt not in visited:
+                    visited.add(nxt)
+                    q.append(nxt)
+    return samples
+
+
 def _point_in_mesh(
     pt: Tuple[float, float, float],
     verts: Sequence[Tuple[float, float, float]],
@@ -2905,16 +2945,20 @@ def _check_pair_collision_and_clearance(
     else:
         min_dist = math.inf
 
-    # Containment check (wholly nested solid with zero surface crossing)
+    # Containment check (wholly nested solid or buried sub-solid in a multipart mesh with zero surface crossing)
     if (
         amin[0] <= bmax[0] and amax[0] >= bmin[0]
         and amin[1] <= bmax[1] and amax[1] >= bmin[1]
         and amin[2] <= bmax[2] and amax[2] >= bmin[2]
     ):
-        if vb and _point_in_mesh(vb[0], va, fa, amin, amax):
-            return "collision", 0.0
-        if va and _point_in_mesh(va[0], vb, fb, bmin, bmax):
-            return "collision", 0.0
+        pts_b = inst_b.get("component_sample_pts") or (vb[:1] if vb else [])
+        for pt in pts_b:
+            if _point_in_mesh(pt, va, fa, amin, amax):
+                return "collision", 0.0
+        pts_a = inst_a.get("component_sample_pts") or (va[:1] if va else [])
+        for pt in pts_a:
+            if _point_in_mesh(pt, vb, fb, bmin, bmax):
+                return "collision", 0.0
 
     if min_clearance_mm > 0.0 and min_dist < min_clearance_mm - 1e-6:
         return "clearance", round(min_dist, 3)
@@ -3052,8 +3096,8 @@ def assemble_check(
         raise FileNotFoundError(f"Input CAD/3MF file not found: {input_path}")
     if not poses_path.is_file():
         raise FileNotFoundError(f"Assembly poses file not found: {poses_path}")
-    if min_clearance_mm < 0.0:
-        raise ValueError(f"min_clearance_mm must be >= 0, got {min_clearance_mm}")
+    if not math.isfinite(float(min_clearance_mm)) or float(min_clearance_mm) < 0.0:
+        raise ValueError(f"min_clearance_mm must be finite and >= 0, got {min_clearance_mm}")
 
     hw_max_height_mm, hw_specs = _resolve_hardware_height_cap(hardware)
     poses_cfg = json.loads(poses_path.read_text(encoding="utf-8"))
@@ -3066,25 +3110,47 @@ def assemble_check(
         raise ValueError("Unresolved 3MF references: " + "; ".join(scene["unresolved_refs"]))
 
     by_name: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
-    by_id: Dict[str, Dict[str, Any]] = {}
-    for obj in scene["objects"]:
+    by_id: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    by_build_idx: Dict[int, Dict[str, Any]] = {}
+    for fallback_idx, obj in enumerate(scene["objects"]):
+        bidx = int(obj.get("build_index", fallback_idx))
+        obj["build_index"] = bidx
         by_name[str(obj["name"])].append(obj)
-        by_id[str(obj["id"])] = obj
+        by_id[str(obj["id"])].append(obj)
+        by_build_idx[bidx] = obj
 
     exclude_patterns = [str(p) for p in (poses_cfg.get("exclude") or [])]
     posed_instances: List[Dict[str, Any]] = []
-    used_obj_ids: set = set()
+    used_build_indices: set = set()
     seen_inst_ids: set = set()
 
     for idx, entry in enumerate(poses_cfg["poses"]):
         if not isinstance(entry, dict):
             raise ValueError(f"poses[{idx}] must be a JSON object.")
+        build_idx_ref = entry.get("build_index")
         obj_id_ref = entry.get("object_id")
         obj_name_ref = entry.get("object")
-        if obj_id_ref is not None:
-            src_obj = by_id.get(str(obj_id_ref))
+
+        if build_idx_ref is not None:
+            if isinstance(build_idx_ref, bool) or not isinstance(build_idx_ref, int):
+                raise ValueError(f"poses[{idx}] build_index must be an integer, got {build_idx_ref!r}.")
+            src_obj = by_build_idx.get(build_idx_ref)
             if src_obj is None:
+                raise ValueError(f"poses[{idx}] references unknown build_index {build_idx_ref!r}.")
+            if obj_id_ref is not None and str(src_obj["id"]) != str(obj_id_ref):
+                raise ValueError(f"poses[{idx}] build_index {build_idx_ref} has object_id {src_obj['id']!r}, not {obj_id_ref!r}.")
+            if obj_name_ref is not None and str(src_obj["name"]) != str(obj_name_ref):
+                raise ValueError(f"poses[{idx}] build_index {build_idx_ref} has name {src_obj['name']!r}, not {obj_name_ref!r}.")
+        elif obj_id_ref is not None:
+            matches = by_id.get(str(obj_id_ref)) or []
+            if len(matches) == 0:
                 raise ValueError(f"poses[{idx}] references unknown object_id {obj_id_ref!r}.")
+            if len(matches) > 1:
+                raise ValueError(
+                    f"poses[{idx}] object_id {obj_id_ref!r} appears in {len(matches)} repeated build items; "
+                    "specify 'build_index' to pose each copy explicitly."
+                )
+            src_obj = matches[0]
         elif obj_name_ref is not None:
             matches = by_name.get(str(obj_name_ref)) or []
             if len(matches) == 0:
@@ -3093,17 +3159,18 @@ def assemble_check(
                 )
             if len(matches) > 1:
                 raise ValueError(
-                    f"poses[{idx}] object name {obj_name_ref!r} is ambiguous ({len(matches)} build items); specify 'object_id'."
+                    f"poses[{idx}] object name {obj_name_ref!r} is ambiguous ({len(matches)} build items); "
+                    "specify 'build_index' (or unique 'object_id')."
                 )
             src_obj = matches[0]
         else:
-            raise ValueError(f"poses[{idx}] must specify 'object' or 'object_id'.")
+            raise ValueError(f"poses[{idx}] must specify 'object', 'object_id', or 'build_index'.")
 
         inst_id = str(entry.get("instance_id") or src_obj["name"])
         if inst_id in seen_inst_ids:
             raise ValueError(f"Duplicate instance_id {inst_id!r} in {poses_path.name}.")
         seen_inst_ids.add(inst_id)
-        used_obj_ids.add(str(src_obj["id"]))
+        used_build_indices.add(int(src_obj["build_index"]))
 
         translate = entry.get("translate") or [0.0, 0.0, 0.0]
         rotate_deg = entry.get("rotate_deg") or [0.0, 0.0, 0.0]
@@ -3146,30 +3213,34 @@ def assemble_check(
         posed_instances.append(
             {
                 "instance_id": inst_id,
+                "build_index": int(src_obj["build_index"]),
                 "object_id": str(src_obj["id"]),
                 "object_name": str(src_obj["name"]),
                 "role": str(entry.get("role") or "part"),
                 "parts": posed_parts,
                 "verts": merged_verts,
                 "faces": merged_faces,
+                "component_sample_pts": _connected_component_sample_points(merged_verts, merged_faces),
                 "bbox_min": bmin,
                 "bbox_max": bmax,
             }
         )
 
-    # Every .3mf object must be either posed or explicitly excluded
+    # Every .3mf build item (including repeated copies of the same objectid) must be posed or explicitly excluded
     unaccounted = []
     for obj in scene["objects"]:
+        bidx = int(obj["build_index"])
         oid = str(obj["id"])
         oname = str(obj["name"])
-        if oid in used_obj_ids:
+        if bidx in used_build_indices:
             continue
-        if any(fnmatch.fnmatch(oname, pat) or pat == oid for pat in exclude_patterns):
+        item_key = f"{oid}#{bidx}"
+        if any(fnmatch.fnmatch(oname, pat) or pat in (oid, item_key) for pat in exclude_patterns):
             continue
-        unaccounted.append(oname)
+        unaccounted.append(f"{oname}[build_index={bidx}]")
     if unaccounted:
         raise ValueError(
-            f"Objects in {input_path.name} are neither posed nor excluded in {poses_path.name}: {sorted(unaccounted)}"
+            f"Build items in {input_path.name} are neither posed nor excluded in {poses_path.name}: {sorted(unaccounted)}"
         )
 
     # Validate allowed_contacts

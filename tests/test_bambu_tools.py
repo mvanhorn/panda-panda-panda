@@ -2754,3 +2754,140 @@ def test_slice_gate_hardware_weight_budget_and_assembly_receipt(tmp_path: Path, 
     r_asm_stale = _run_mock("asm_stale", 18.0, 1, hardware=["windup_walking_small"], assembly_receipt=asm_rcpt)
     assert r_asm_stale["verdict"] == "BLOCKED"
     assert any("poses_sha256 mismatch" in b for b in r_asm_stale["blockers"])
+
+
+def test_greptile_pr17_regressions_buried_subsolid_repeated_items_nan_and_multiplate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. Buried second connected solid inside a multipart mesh must be caught as collision
+    outer_box = _make_box_stl(tmp_path / "outer.stl", 40.0, 40.0, 40.0)
+    # Multipart mesh: first box outside at X=60..70, second box wholly buried inside outer_box at X=10..20, Y=10..20, Z=10..20
+    multi_stl = _write_multi_box_stl(
+        tmp_path / "multi.stl",
+        [(60.0, 0.0, 0.0, 10.0, 10.0, 10.0), (10.0, 10.0, 10.0, 10.0, 10.0, 10.0)],
+    )
+    buried_3mf = tmp_path / "buried.3mf"
+    buried_manifest = {
+        "preset": "0.20mm Standard @BBL P2S",
+        "objects": [
+            {"name": "Outer", "extruder": 1, "transform": "1 0 0 0 1 0 0 0 1 0 0 0", "parts": [{"name": "o", "source": str(outer_box), "extruder": 1}]},
+            {"name": "Multi", "extruder": 2, "transform": "1 0 0 0 1 0 0 0 1 0 0 0", "parts": [{"name": "m", "source": str(multi_stl), "extruder": 2}]},
+        ],
+    }
+    assert _pack_helper(tmp_path, buried_manifest, buried_3mf)["verdict"] == "PROCEED"
+    buried_poses = tmp_path / "buried_poses.json"
+    buried_poses.write_text(
+        json.dumps(
+            {
+                "poses": [
+                    {"instance_id": "outer", "object": "Outer", "translate": [0, 0, 0], "rotate_deg": [0, 0, 0]},
+                    {"instance_id": "multi", "object": "Multi", "translate": [0, 0, 0], "rotate_deg": [0, 0, 0]},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    buried_res = bambu_cad_preview.assemble_check(buried_3mf, buried_poses, render_png=False, receipt_path=tmp_path / "b_rcpt.json")
+    assert buried_res["verdict"] == "FAIL"
+    assert any(p["status"] == "collision" for p in buried_res["pair_checks"])
+
+    # 2. Repeated build items sharing one objectid must be tracked independently via build_index
+    rep_3mf = tmp_path / "repeated.3mf"
+    repeated_oid = "1"
+    with zipfile.ZipFile(buried_3mf, "r") as zin, zipfile.ZipFile(rep_3mf, "w") as zout:
+        for item in zin.infolist():
+            data = zin.read(item.filename)
+            if item.filename == "3D/3dmodel.model":
+                text = data.decode("utf-8")
+                # Duplicate the first <item .../> in <build> so the same objectid appears twice
+                import re as _re
+                m = _re.search(r"<item\b[^>]*/>", text)
+                assert m is not None
+                oid_m = _re.search(r'objectid="([^"]+)"', m.group(0))
+                assert oid_m is not None
+                repeated_oid = oid_m.group(1)
+                text = text.replace(m.group(0), m.group(0) + "\n    " + m.group(0), 1)
+                data = text.encode("utf-8")
+            zout.writestr(item, data)
+    # Posing the repeated object by object_id without build_index fails closed
+    dup_bad = tmp_path / "dup_bad.json"
+    dup_bad.write_text(
+        json.dumps(
+            {
+                "exclude": ["Multi"],
+                "poses": [{"instance_id": "copy0", "object_id": repeated_oid, "translate": [0, 0, 0], "rotate_deg": [0, 0, 0]}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="build_index"):
+        bambu_cad_preview.assemble_check(rep_3mf, dup_bad, render_png=False)
+
+    # Posing only build_index=0 while leaving build_index=1 unaccounted also fails closed
+    dup_partial = tmp_path / "dup_partial.json"
+    dup_partial.write_text(
+        json.dumps(
+            {
+                "exclude": ["Multi"],
+                "poses": [{"instance_id": "copy0", "build_index": 0, "translate": [0, 0, 0], "rotate_deg": [0, 0, 0]}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="neither posed nor excluded"):
+        bambu_cad_preview.assemble_check(rep_3mf, dup_partial, render_png=False)
+
+    # Posing both build_index=0 and build_index=1 cleanly separated passes
+    dup_ok = tmp_path / "dup_ok.json"
+    dup_ok.write_text(
+        json.dumps(
+            {
+                "exclude": ["Multi"],
+                "poses": [
+                    {"instance_id": "copy0", "build_index": 0, "translate": [0, 0, 0], "rotate_deg": [0, 0, 0]},
+                    {"instance_id": "copy1", "build_index": 1, "translate": [60, 0, 0], "rotate_deg": [0, 0, 0]},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    dup_res = bambu_cad_preview.assemble_check(rep_3mf, dup_ok, render_png=False, receipt_path=tmp_path / "dup_rcpt.json")
+    assert dup_res["verdict"] == "OK", dup_res
+
+    # 3. Non-finite limits (nan/inf) must raise ValueError instead of silently passing checks
+    with pytest.raises(ValueError, match="finite"):
+        bambu_slice_gate.evaluate_payload_budget(25.0, 1, None, float("nan"))
+    with pytest.raises(ValueError, match="finite"):
+        bambu_slice_gate.evaluate_payload_budget(25.0, 1, None, float("inf"))
+    with pytest.raises(ValueError, match="finite"):
+        bambu_cad_preview.assemble_check(buried_3mf, buried_poses, min_clearance_mm=float("nan"), render_png=False)
+
+    monkeypatch.setenv("PPP_HOME", str(tmp_path / "bad_inv"))
+    (tmp_path / "bad_inv").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "bad_inv" / "hardware_inventory.json").write_text(
+        json.dumps({"parts": [{"id": "windup_walking_small", "name": "W", "status": "on_hand", "cad_spec": {"max_shell_height_mm": float("inf"), "max_shell_weight_g": float("nan")}}]}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="invalid max_shell_height_mm"):
+        bambu_cad_preview._resolve_hardware_height_cap(["windup_walking_small"])
+    with pytest.raises(ValueError, match="invalid max_shell_weight_g"):
+        bambu_slice_gate.evaluate_payload_budget(18.0, 1, ["windup_walking_small"], None)
+
+    # 4. Multi-plate archive object_count fallback counts ONLY the selected plate, never unrelated plates
+    mp_3mf = tmp_path / "two_plate.3mf"
+    ms_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?><config>'
+        '<plate><metadata key="plater_id" value="1"/><model_instance><metadata key="object_id" value="1"/></model_instance></plate>'
+        '<plate><metadata key="plater_id" value="2"/><model_instance><metadata key="object_id" value="2"/></model_instance></plate>'
+        '</config>'
+    )
+    model_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?><model xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">'
+        '<resources/><build><item objectid="1"/><item objectid="2"/></build></model>'
+    )
+    with zipfile.ZipFile(mp_3mf, "w") as zf:
+        zf.writestr("Metadata/model_settings.config", ms_xml)
+        zf.writestr("3D/3dmodel.model", model_xml)
+    assert bambu_slice_gate._count_input_build_items(mp_3mf, plate_index=1) == 1
+    assert bambu_slice_gate._count_input_build_items(mp_3mf, plate_index=2) == 1
+    assert bambu_slice_gate._count_input_build_items(mp_3mf, plate_index=3) is None

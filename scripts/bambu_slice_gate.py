@@ -7,6 +7,7 @@ import argparse
 import datetime
 import hashlib
 import json
+import math
 import os
 import subprocess
 import sys
@@ -266,8 +267,10 @@ def evaluate_payload_budget(
     allow_overweight: bool = False,
 ) -> Tuple[List[str], List[str], Optional[Dict[str, Any]]]:
     """Validate sliced weight against hardware single-shell limits and explicit whole-plate caps."""
-    if max_weight_g is not None and float(max_weight_g) <= 0.0:
-        raise ValueError(f"--max-weight-g must be > 0, got {max_weight_g}")
+    if max_weight_g is not None:
+        mw = float(max_weight_g)
+        if not math.isfinite(mw) or mw <= 0.0:
+            raise ValueError(f"--max-weight-g must be finite and > 0, got {max_weight_g}")
 
     hw_specs: List[Dict[str, Any]] = []
     hw_caps: List[float] = []
@@ -280,7 +283,7 @@ def evaluate_payload_budget(
         hw_w = cad_spec.get("max_shell_weight_g")
         if hw_w is not None:
             hw_w_f = float(hw_w)
-            if hw_w_f <= 0.0:
+            if not math.isfinite(hw_w_f) or hw_w_f <= 0.0:
                 raise ValueError(f"Hardware {raw!r} has invalid max_shell_weight_g={hw_w!r}")
             hw_caps.append(hw_w_f)
         hw_specs.append(
@@ -379,11 +382,39 @@ def extract_plate_preview(
         return None, f"Exported sliced archive {exported_3mf.name} is corrupt (not a valid ZIP/.3mf)"
 
 
-def _count_input_build_items(path: Path) -> Optional[int]:
-    """Count build <item> elements in a .3mf archive as fallback when slice_info.config has no <object> nodes."""
+def _count_input_build_items(path: Path, plate_index: Optional[int] = None) -> Optional[int]:
+    """Count objects on the selected plate of a .3mf archive without counting unrelated plates."""
     try:
         with zipfile.ZipFile(path, "r") as zf:
-            if "3D/3dmodel.model" not in set(zf.namelist()):
+            names = set(zf.namelist())
+            # Prefer per-plate <model_instance> assignments from Metadata/model_settings.config when present
+            if "Metadata/model_settings.config" in names:
+                ms_root = ET.fromstring(zf.read("Metadata/model_settings.config"))
+                plates = ms_root.findall("plate")
+                if plates:
+                    target_idx = int(plate_index) if plate_index is not None else 1
+                    matched_plate = None
+                    for pos, p_el in enumerate(plates, start=1):
+                        pid = None
+                        for meta in p_el.findall("metadata"):
+                            if meta.attrib.get("key") == "plater_id":
+                                pid = meta.attrib.get("value", "").strip()
+                                break
+                        if pid == str(target_idx) or (pid is None and pos == target_idx):
+                            matched_plate = p_el
+                            break
+                    if matched_plate is not None:
+                        instances = matched_plate.findall("model_instance")
+                        if instances:
+                            return len(instances)
+                    # Multi-plate archive where selected plate had no countable instance entries -> unavailable
+                    if len(plates) > 1 or target_idx != 1:
+                        return None
+
+            # Fallback to 3D/3dmodel.model <item> count ONLY for single-plate archives on plate 1
+            if plate_index is not None and int(plate_index) != 1:
+                return None
+            if "3D/3dmodel.model" not in names:
                 return None
             root = ET.fromstring(zf.read("3D/3dmodel.model"))
             items = [el for el in root.iter() if el.tag.endswith("}item") or el.tag == "item"]
@@ -417,10 +448,15 @@ def run_slice_gate(
     if not input_path.is_file():
         raise FileNotFoundError(f"Input .3mf file not found: {input_path}")
     # Fail fast on invalid weight cap or unknown hardware ID before invoking Bambu Studio
-    if max_weight_g is not None and float(max_weight_g) <= 0.0:
-        raise ValueError(f"--max-weight-g must be > 0, got {max_weight_g}")
+    if max_weight_g is not None:
+        mw = float(max_weight_g)
+        if not math.isfinite(mw) or mw <= 0.0:
+            raise ValueError(f"--max-weight-g must be finite and > 0, got {max_weight_g}")
     for hid in hardware or []:
-        bambu_hardware.resolve_hardware_spec(str(hid))
+        spec_entry = bambu_hardware.resolve_hardware_spec(str(hid))
+        hw_w = (spec_entry.get("cad_spec") or {}).get("max_shell_weight_g")
+        if hw_w is not None and (not math.isfinite(float(hw_w)) or float(hw_w) <= 0.0):
+            raise ValueError(f"Hardware {hid!r} has invalid max_shell_weight_g={hw_w!r}")
 
     output_dir.mkdir(parents=True, exist_ok=True)
     input_sha256 = sha256_file(input_path)
@@ -553,7 +589,7 @@ def run_slice_gate(
             weight_val = si_metrics.get("weight_g")
         obj_count = si_metrics.get("object_count")
         if obj_count is None:
-            obj_count = _count_input_build_items(input_path)
+            obj_count = _count_input_build_items(input_path, plate_index=resolved_plate)
         slice_summary = {
             "return_code": rc_val,
             "warning_message": warn_msg,

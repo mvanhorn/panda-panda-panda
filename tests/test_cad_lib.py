@@ -197,6 +197,33 @@ def test_radial_magnet_pocket_beveled_profile_and_boss() -> None:
     assert len(bossed.decompose()) == 1
     assert bossed.volume() > 0
 
+    # Thin shell (outer=25, inner=24, 1.0mm wall < 1.2mm min_inner_wall): boss MUST stay attached to shell (single solid!)
+    thin_shell = (
+        m3d.Manifold.cylinder(12.0, 25.0, 25.0, 48).translate((0.0, 0.0, -6.0))
+        - m3d.Manifold.cylinder(14.0, 24.0, 24.0, 48).translate((0.0, 0.0, -7.0))
+    )
+    tb_cut, tb_boss, tb_meta = cad_lib.radial_magnet_pocket(
+        "6x3", outer_radius_mm=25.0, inner_radius_mm=24.0, add_flat_boss=True
+    )
+    assert tb_boss is not None
+    assert tb_meta["remaining_inner_wall_mm"] >= 1.2
+    thin_attached = (thin_shell + tb_boss) - tb_cut
+    assert len(thin_attached.decompose()) == 1
+
+    # Impossibly thin wall (0.5mm) cannot anchor safely without detaching or breaching -> ValueError
+    with pytest.raises(ValueError, match="attach a raised boss"):
+        cad_lib.radial_magnet_pocket("6x3", outer_radius_mm=25.0, inner_radius_mm=24.5, add_flat_boss=True)
+
+    # Piecewise-linear knot profile catches an interior cavity ridge analytically, and unrestricted callables are rejected
+    with pytest.raises(ValueError, match="add_flat_boss=True"):
+        cad_lib.radial_magnet_pocket(
+            "6x3",
+            outer_radius_mm=25.0,
+            inner_radius_mm=[(-3.1, 17.0), (0.0, 21.5), (3.1, 17.0)],
+        )
+    with pytest.raises(ValueError, match="Callable radius profiles"):
+        cad_lib.radial_magnet_pocket("6x3", outer_radius_mm=lambda z: 25.0)
+
 
 def test_flat_inlay_pocket_on_tapered_cylinder_and_bezel() -> None:
     # Reproduces King Crunch v3 tapered stalk (R=20.8 -> 19.5) with inner cavity R=12.93: flush recess breaches cavity!

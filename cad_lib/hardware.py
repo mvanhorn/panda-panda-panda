@@ -3,31 +3,131 @@
 from __future__ import annotations
 
 import math
-from typing import Any, Callable, Dict, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import manifold3d as m3d
 
-RadiusSpec = Union[float, int, Tuple[float, float], Sequence[float], Callable[[float], float]]
+RadiusSpec = Union[float, int, Tuple[float, float], Sequence[Tuple[float, float]]]
 
 
-def _eval_radius_profile(radius_spec: RadiusSpec, z_rel: float, half_span: float) -> float:
-    """Evaluate a constant, linearly tapered (r_bottom, r_top), or callable radius profile at z_rel in [-half_span, half_span]."""
+def _parse_radius_knots(radius_spec: RadiusSpec, half_span: float) -> List[Tuple[float, float]]:
+    """Normalize a constant, 2-value linear taper, or piecewise-linear [(z_rel, r), ...] profile into sorted knots.
+
+    Rejects unrestricted callables so inner ridges or bevel steps can never be missed between sample heights.
+    """
     if callable(radius_spec):
-        val = float(radius_spec(z_rel))
-    elif isinstance(radius_spec, (int, float)):
-        val = float(radius_spec)
-    elif isinstance(radius_spec, (tuple, list)) and len(radius_spec) == 2:
-        r_bot, r_top = float(radius_spec[0]), float(radius_spec[1])
-        u = 0.5 if half_span <= 0.0 else (z_rel + half_span) / (2.0 * half_span)
-        u = max(0.0, min(1.0, u))
-        val = r_bot + (r_top - r_bot) * u
-    else:
         raise ValueError(
-            f"Unsupported radius profile {radius_spec!r}; pass a float, (r_bottom, r_top) tuple, or callable(z_rel)."
+            "Callable radius profiles cannot be certified analytically for hidden ridges; pass a float, "
+            "(r_bottom, r_top) taper tuple, or explicit sorted [(z_rel, radius_mm), ...] knot list."
         )
-    if val <= 0.0:
-        raise ValueError(f"Radius profile evaluated to non-positive value {val:.3f}mm at z_rel={z_rel:.3f}mm")
-    return val
+    if isinstance(radius_spec, (int, float)) and not isinstance(radius_spec, bool):
+        val = float(radius_spec)
+        if not math.isfinite(val) or val <= 0.0:
+            raise ValueError(f"Radius must be finite and > 0, got {radius_spec!r}")
+        return [(-half_span, val), (half_span, val)]
+
+    if isinstance(radius_spec, (tuple, list)) and len(radius_spec) == 2 and all(
+        isinstance(x, (int, float)) and not isinstance(x, bool) for x in radius_spec
+    ):
+        r_bot, r_top = float(radius_spec[0]), float(radius_spec[1])
+        if not (math.isfinite(r_bot) and math.isfinite(r_top)) or r_bot <= 0.0 or r_top <= 0.0:
+            raise ValueError(f"Linear radius taper values must be finite and > 0, got {radius_spec!r}")
+        return [(-half_span, r_bot), (half_span, r_top)]
+
+    if isinstance(radius_spec, (tuple, list)) and len(radius_spec) >= 2 and all(
+        isinstance(item, (tuple, list)) and len(item) == 2 for item in radius_spec
+    ):
+        knots: List[Tuple[float, float]] = []
+        for z_raw, r_raw in radius_spec:
+            zf, rf = float(z_raw), float(r_raw)
+            if not (math.isfinite(zf) and math.isfinite(rf)) or rf <= 0.0:
+                raise ValueError(f"Invalid radius knot ({z_raw!r}, {r_raw!r}); z must be finite and r > 0.")
+            if knots and zf <= knots[-1][0]:
+                raise ValueError("Piecewise-linear radius knots must have strictly increasing z_rel values.")
+            knots.append((zf, rf))
+        if knots[0][0] > -half_span + 1e-6 or knots[-1][0] < half_span - 1e-6:
+            raise ValueError(
+                f"Piecewise-linear radius knots [{knots[0][0]:.3f}, {knots[-1][0]:.3f}] must cover full "
+                f"footprint [{-half_span:.3f}, {half_span:.3f}]."
+            )
+        # Clip knot list strictly to [-half_span, +half_span] using exact linear interpolation at endpoints
+        def _interp(z_target: float) -> float:
+            for (za, ra), (zb, rb) in zip(knots, knots[1:]):
+                if za - 1e-9 <= z_target <= zb + 1e-9:
+                    t = 0.0 if abs(zb - za) < 1e-12 else (z_target - za) / (zb - za)
+                    return ra + (rb - ra) * t
+            return knots[-1][1]
+
+        clipped: List[Tuple[float, float]] = [(-half_span, _interp(-half_span))]
+        for zf, rf in knots:
+            if -half_span + 1e-9 < zf < half_span - 1e-9:
+                clipped.append((zf, rf))
+        clipped.append((half_span, _interp(half_span)))
+        return clipped
+
+    raise ValueError(
+        f"Unsupported radius profile {radius_spec!r}; pass a float, (r_bottom, r_top) tuple, "
+        "or sorted [(z_rel, radius_mm), ...] piecewise-linear knots."
+    )
+
+
+def _exact_chord_bounds_circular(
+    knots: Sequence[Tuple[float, float]],
+    pocket_r: float,
+) -> Tuple[float, float, float]:
+    """Compute exact (r_outer_min_chord, r_outer_max, max_sagitta) over piecewise-linear knots for a circular pocket.
+
+    On each linear segment r(z) = a*z + b, f(z) = r(z)^2 - (pocket_r^2 - z^2) = (a^2 + 1)*z^2 + 2*a*b*z + (b^2 - pocket_r^2)
+    is strictly convex in z, so its exact minimum on [za, zb] occurs at za, zb, or z* = -a*b / (a^2 + 1).
+    """
+    min_chord2 = math.inf
+    max_r = -math.inf
+    max_sag = 0.0
+    for (za, ra), (zb, rb) in zip(knots, knots[1:]):
+        max_r = max(max_r, ra, rb)
+        dz = zb - za
+        a = 0.0 if abs(dz) < 1e-12 else (rb - ra) / dz
+        b = ra - a * za
+        candidates = [za, zb]
+        z_star = -(a * b) / (a * a + 1.0)
+        if za < z_star < zb:
+            candidates.append(z_star)
+        for zc in candidates:
+            rc = a * zc + b
+            hc2 = max(0.0, pocket_r * pocket_r - zc * zc)
+            hc = math.sqrt(hc2)
+            if rc <= hc + 0.5:
+                raise ValueError(
+                    f"Magnet pocket diameter {2.0 * pocket_r:.2f}mm is too wide for cylinder outer radius "
+                    f"{rc:.2f}mm at z_rel={zc:.2f}mm."
+                )
+            chord2 = rc * rc - hc2
+            if chord2 < min_chord2:
+                min_chord2 = chord2
+            sag = rc - math.sqrt(chord2)
+            if sag > max_sag:
+                max_sag = sag
+    return math.sqrt(min_chord2), max_r, max_sag
+
+
+def _exact_chord_bounds_rect(
+    knots: Sequence[Tuple[float, float]],
+    half_w: float,
+    with_bezel: bool,
+) -> Tuple[float, float, float]:
+    """Compute exact (y_chord_min, r_outer_min, r_outer_max) over piecewise-linear knots for a rectangular pocket."""
+    min_r = min(r for _, r in knots)
+    max_r = max(r for _, r in knots)
+    if min_r > half_w + 0.5:
+        y_chord_min = math.sqrt(min_r * min_r - half_w * half_w)
+    elif not with_bezel:
+        raise ValueError(
+            f"Flat inlay pocket width {2.0 * half_w:.2f}mm exceeds safe cylinder width for min outer radius "
+            f"{min_r:.2f}mm. Narrow the tile or set with_bezel=True."
+        )
+    else:
+        y_chord_min = 0.0
+    return y_chord_min, min_r, max_r
 
 
 def _rounded_rect_cs(width: float, height: float, corner_radius: float, seg: int = 8) -> m3d.CrossSection:
@@ -209,29 +309,14 @@ def radial_magnet_pocket(
     pocket_r = pocket_dia * 0.5
     pocket_depth = thick + extra_depth_mm
 
-    # Sample the full circular footprint across z_rel in [-pocket_r, +pocket_r]
-    n_samples = 25
-    outer_radii = []
-    outer_chords = []
-    inner_radii = []
-    for i in range(n_samples):
-        z_rel = -pocket_r + (2.0 * pocket_r) * (i / (n_samples - 1))
-        half_chord = math.sqrt(max(0.0, pocket_r * pocket_r - z_rel * z_rel))
-        ro = _eval_radius_profile(outer_radius_mm, z_rel, pocket_r)
-        if ro <= half_chord + 0.5:
-            raise ValueError(
-                f"Magnet pocket diameter {pocket_dia:.2f}mm is too wide for cylinder outer radius "
-                f"{ro:.2f}mm at z_rel={z_rel:.2f}mm."
-            )
-        outer_radii.append(ro)
-        outer_chords.append(math.sqrt(ro * ro - half_chord * half_chord))
-        if inner_radius_mm is not None:
-            inner_radii.append(_eval_radius_profile(inner_radius_mm, z_rel, pocket_r))
-
-    r_outer_min_chord = min(outer_chords)
-    r_outer_max = max(outer_radii)
-    r_inner_max = max(inner_radii) if inner_radii else None
-    sagitta_mm = max(ro - rc for ro, rc in zip(outer_radii, outer_chords))
+    # Exact analytic bounds over piecewise-linear knots across z_rel in [-pocket_r, +pocket_r]
+    outer_knots = _parse_radius_knots(outer_radius_mm, pocket_r)
+    r_outer_min_chord, r_outer_max, sagitta_mm = _exact_chord_bounds_circular(outer_knots, pocket_r)
+    if inner_radius_mm is not None:
+        inner_knots = _parse_radius_knots(inner_radius_mm, pocket_r)
+        r_inner_max: Optional[float] = max(r for _, r in inner_knots)
+    else:
+        r_inner_max = None
 
     boss_solid: Optional[m3d.Manifold] = None
     if add_flat_boss:
@@ -241,7 +326,7 @@ def radial_magnet_pocket(
             else (r_outer_max + 0.5)
         )
         r_seat = float(boss_seat_radius_mm) if boss_seat_radius_mm is not None else max(r_outer_max + 0.5, min_safe_seat)
-        if r_seat < r_outer_min_chord - 1e-6:
+        if not math.isfinite(r_seat) or r_seat < r_outer_min_chord - 1e-6:
             raise ValueError(
                 f"boss_seat_radius_mm ({r_seat:.2f}mm) must be >= min outer chord radius ({r_outer_min_chord:.2f}mm)."
             )
@@ -253,10 +338,17 @@ def radial_magnet_pocket(
                 "Increase boss_seat_radius_mm."
             )
         boss_r = pocket_r + max(0.8, float(boss_wall_mm))
-        r_anchor_floor = (r_inner_max + min_inner_wall_mm) if r_inner_max is not None else 1.0
-        r_anchor = max(r_anchor_floor, min(r_bottom - 1.5, r_outer_min_chord - 2.0))
-        if r_anchor >= r_seat - 0.5:
-            r_anchor = max(r_anchor_floor, r_seat - 1.5)
+        # Boss anchor MUST sit strictly inside existing host wall material (never detached outside outer_radius)
+        # and outside any internal cavity so unioning (host + boss) forms one attached manifold without cavity intrusion.
+        attach_margin = 0.4
+        r_anchor_max = r_outer_min_chord - attach_margin
+        r_anchor_min = (r_inner_max + attach_margin) if r_inner_max is not None else 1.0
+        if r_anchor_max < r_anchor_min - 1e-9:
+            raise ValueError(
+                f"Host wall between inner cavity ({r_inner_max:.2f}mm) and min outer chord ({r_outer_min_chord:.2f}mm) "
+                f"is only {r_outer_min_chord - r_inner_max:.2f}mm thick; need >= {2.0 * attach_margin:.2f}mm to attach a raised boss safely."
+            )
+        r_anchor = max(r_anchor_min, min(r_anchor_max, r_bottom - 1.0))
         boss_len = r_seat - r_anchor
         # Self-supporting 45-degree underside teardrop boss via convex hull of horizontal boss cylinder + lower anchor slice
         front_cyl = m3d.Manifold.cylinder(boss_len, boss_r, boss_r, segments).translate((0.0, 0.0, r_anchor)).rotate((90.0, 0.0, 0.0))
@@ -348,29 +440,13 @@ def flat_inlay_pocket_on_cylinder(
     half_h = pocket_h * 0.5
     pocket_depth = float(tile_thickness_mm) + float(depth_margin_mm)
 
-    n_samples = 25
-    outer_radii = []
-    outer_chords = []
-    inner_radii = []
-    for i in range(n_samples):
-        z_rel = -half_h + (2.0 * half_h) * (i / (n_samples - 1))
-        ro = _eval_radius_profile(outer_radius_mm, z_rel, half_h)
-        outer_radii.append(ro)
-        if ro > half_w + 0.5:
-            outer_chords.append(math.sqrt(ro * ro - half_w * half_w))
-        elif not with_bezel:
-            raise ValueError(
-                f"Flat inlay pocket width {pocket_w:.2f}mm exceeds safe cylinder width for outer radius "
-                f"{ro:.2f}mm at z_rel={z_rel:.2f}mm. Narrow the tile or set with_bezel=True."
-            )
-        else:
-            outer_chords.append(0.0)
-        if inner_radius_mm is not None:
-            inner_radii.append(_eval_radius_profile(inner_radius_mm, z_rel, half_h))
-
-    y_chord_min = min(outer_chords)
-    r_outer_max = max(outer_radii)
-    r_inner_max = max(inner_radii) if inner_radii else None
+    outer_knots = _parse_radius_knots(outer_radius_mm, half_h)
+    y_chord_min, r_outer_min, r_outer_max = _exact_chord_bounds_rect(outer_knots, half_w, with_bezel=with_bezel)
+    if inner_radius_mm is not None:
+        inner_knots = _parse_radius_knots(inner_radius_mm, half_h)
+        r_inner_max: Optional[float] = max(r for _, r in inner_knots)
+    else:
+        r_inner_max = None
 
     bezel_solid: Optional[m3d.Manifold] = None
     if with_bezel:
@@ -380,6 +456,8 @@ def flat_inlay_pocket_on_cylinder(
             else (r_outer_max + 0.5)
         )
         y_seat = float(bezel_seat_y_mm) if bezel_seat_y_mm is not None else max(r_outer_max + 0.5, min_safe_seat)
+        if not math.isfinite(y_seat) or y_seat <= 0.0:
+            raise ValueError(f"bezel_seat_y_mm must be finite and > 0, got {bezel_seat_y_mm!r}")
         y_back = y_seat - pocket_depth
         if r_inner_max is not None and (y_back - r_inner_max) < (min_inner_wall_mm - 1e-9):
             raise ValueError(
@@ -389,10 +467,18 @@ def flat_inlay_pocket_on_cylinder(
         bw = pocket_w + 2.0 * float(bezel_wall_mm)
         bh = pocket_h + 2.0 * float(bezel_wall_mm)
         br = corner_radius_mm + float(bezel_wall_mm)
-        y_anchor_floor = (r_inner_max + min_inner_wall_mm) if r_inner_max is not None else 1.0
-        y_anchor = max(y_anchor_floor, min(y_back - 1.5, max(1.0, y_chord_min - 1.5)))
-        if y_anchor >= y_seat - 0.5:
-            y_anchor = max(y_anchor_floor, y_seat - 1.5)
+        # Bezel anchor MUST penetrate inside existing host outer wall while staying outside any internal cavity.
+        attach_margin = 0.4
+        host_attach_surface = y_chord_min if y_chord_min > 0.0 else r_outer_min
+        y_anchor_max = host_attach_surface - attach_margin
+        y_anchor_min = (r_inner_max + attach_margin) if r_inner_max is not None else 1.0
+        if y_anchor_max < y_anchor_min - 1e-9:
+            raise ValueError(
+                f"Host wall between inner cavity ({r_inner_max:.2f}mm) and bezel attachment surface "
+                f"({host_attach_surface:.2f}mm) is only {host_attach_surface - r_inner_max:.2f}mm; "
+                f"need >= {2.0 * attach_margin:.2f}mm to attach a bezel safely without detaching or breaching."
+            )
+        y_anchor = max(y_anchor_min, min(y_anchor_max, y_back - 1.0))
         bezel_len = y_seat - y_anchor
         front_cs = _rounded_rect_cs(bw, bh, br, seg=8)
         front_box = m3d.Manifold.extrude(front_cs, bezel_len).translate((0.0, 0.0, y_anchor)).rotate((90.0, 0.0, 0.0))
