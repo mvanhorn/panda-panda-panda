@@ -901,3 +901,73 @@ def test_overridden_filament_type_paint_slot_audit_and_prime_tower_clamping(tmp_
 
     with pytest.raises(ValueError, match="outside project filament_colour count"):
         bambu_guide.render_webgl_guide(remapped, tmp_path / "bad_guide.html")
+
+    # Complete final-sized per-filament overrides (e.g. 9-entry filament_type on an 8->9 grown H2C plate) succeed,
+    # while mismatched lengths fail cleanly.
+    status_ult = bambu_preflight.normalize_printer_status(_ultimate_raw_status())
+    out_9 = tmp_path / "h2c_9_override.3mf"
+    bambu_3mf_pack.pack_from_manifest(
+        _manifest(tmp_path, [1, 9], project_overrides={"filament_type": ["PLA"] * 8 + ["PETG"]}),
+        out_9,
+        printer="h2c",
+        ams_status=status_ult,
+    )
+    assert _project(out_9)["filament_type"] == ["PLA"] * 8 + ["PETG"]
+    assert bambu_3mf_pack.audit_3mf(out_9)["verdict"] == "PROCEED"
+    with pytest.raises(ValueError, match=r"project_overrides\['filament_type'\] has 8 entries"):
+        bambu_3mf_pack.pack_from_manifest(
+            _manifest(tmp_path, [1, 9], project_overrides={"filament_type": ["PLA"] * 8}),
+            tmp_path / "h2c_9_bad.3mf",
+            printer="h2c",
+            ams_status=status_ult,
+        )
+
+    # _part_layer_bands walks root meshes directly inside 3D/3dmodel.model and nested components.
+    nested_3mf = tmp_path / "nested_root.3mf"
+    root_model = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02"'
+        ' xmlns:p="http://schemas.microsoft.com/3dmanufacturing/production/2015/06">\n'
+        "  <resources>\n"
+        '    <object id="1" type="model"><mesh><vertices>'
+        '<vertex x="0" y="0" z="0"/><vertex x="10" y="0" z="0"/><vertex x="0" y="10" z="2"/>'
+        '</vertices><triangles><triangle v1="0" v2="1" v3="2"/></triangles></mesh></object>\n'
+        '    <object id="2" type="model"><components>'
+        '<component p:path="/3D/Objects/sub.model" objectid="10" transform="1 0 0 0 1 0 0 0 1 0 0 0"/>'
+        "</components></object>\n"
+        '    <object id="3" type="model"><components>'
+        '<component objectid="2" transform="1 0 0 0 1 0 0 0 1 0 0 0"/>'
+        "</components></object>\n"
+        "  </resources>\n"
+        "  <build>\n"
+        '    <item objectid="1" transform="1 0 0 0 1 0 0 0 1 40 40 0"/>\n'
+        '    <item objectid="3" transform="1 0 0 0 1 0 0 0 1 80 40 0"/>\n'
+        "  </build>\n"
+        "</model>\n"
+    )
+    sub_model = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">\n'
+        "  <resources>\n"
+        '    <object id="10" type="model"><mesh><vertices>'
+        '<vertex x="0" y="0" z="0"/><vertex x="10" y="0" z="0"/><vertex x="0" y="10" z="2"/>'
+        '</vertices><triangles><triangle v1="0" v2="1" v3="2" paint_color="8"/></triangles></mesh></object>\n'
+        "  </resources>\n"
+        "</model>\n"
+    )
+    ms_xml = (
+        '<config>'
+        '<object id="1"><metadata key="extruder" value="1"/></object>'
+        '<object id="3"><metadata key="extruder" value="2"/></object>'
+        "</config>"
+    )
+    with zipfile.ZipFile(nested_3mf, "w") as zf:
+        zf.writestr("3D/3dmodel.model", root_model)
+        zf.writestr("3D/Objects/sub.model", sub_model)
+        zf.writestr("Metadata/model_settings.config", ms_xml)
+    with zipfile.ZipFile(nested_3mf, "r") as zf:
+        import xml.etree.ElementTree as ET
+
+        bands = bambu_3mf_pack._part_layer_bands(zf, ET.fromstring(ms_xml))
+    assert len(bands) == 2
+    assert bambu_3mf_pack.max_filaments_per_layer(bands) == 2

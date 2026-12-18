@@ -3717,6 +3717,16 @@ def cmd_reconcile_history(args: argparse.Namespace) -> Dict[str, Any]:
                 job_applied_slots: set[int] = set()
 
                 has_nonstandard_bays = any(k.startswith(("HT-", "EXT")) for k in bay_state)
+                nonstandard_snapshot_slots = {
+                    s_idx
+                    for s_idx, lbls in all_slot_labels.items()
+                    if any(lbl.startswith(("HT-", "EXT")) for lbl in lbls)
+                }
+                claimed_labels_by_other_slot: Dict[str, set[int]] = {}
+                for s_idx, lbls in all_slot_labels.items():
+                    for lbl in lbls:
+                        claimed_labels_by_other_slot.setdefault(lbl, set()).add(s_idx)
+
                 for su in slot_usages:
                     slot_num = su["slot"]
                     slot_lbl: Optional[str] = None
@@ -3733,8 +3743,16 @@ def cmd_reconcile_history(args: argparse.Namespace) -> Dict[str, Any]:
                             slot_lbl = next(iter(seen_lbls))
                         else:
                             slot_label_ambiguous = True
-                    elif not snapshots and not has_nonstandard_bays:
-                        slot_lbl = _slot_label_for_index(slot_num)
+                    else:
+                        candidate_lbl = _slot_label_for_index(slot_num)
+                        claimed_elsewhere = bool(claimed_labels_by_other_slot.get(candidate_lbl, set()) - {slot_num})
+                        blocked_by_earlier_nonstandard = any(ns <= slot_num for ns in nonstandard_snapshot_slots)
+                        if (
+                            not claimed_elsewhere
+                            and not blocked_by_earlier_nonstandard
+                            and (slot_num <= 4 or not has_nonstandard_bays)
+                        ):
+                            slot_lbl = candidate_lbl
 
                     bs = bay_state.get(slot_lbl) or {} if slot_lbl is not None else {}
                     matched_sp: Optional[Dict[str, Any]] = None

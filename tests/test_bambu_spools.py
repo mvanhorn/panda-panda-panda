@@ -1344,3 +1344,40 @@ def test_external_spools_sync_inventory_history_and_plan_swaps(tmp_path: Path, c
     assert len(sw4["overflow_colors"]) == 1
     rc, sw5 = _run_cli(["plan-swaps", "--file", str(inv_sw), "--ams-status", str(ams_5), "--slots", "5", "--colors", "Jade White,Black,Red,Blue,Bambu Green"], capsys)
     assert rc == 0 and sw5["fits_ams_slots"] is True and sw5["ready_without_swaps"] is True
+
+    # 5. reconcile-history keeps ordinary A4 fallback when snapshots only report slots 1-3 (pinned A4 + two same-color spools).
+    inv_a4 = tmp_path / "a4_pin_inv.json"
+    _run_cli(["add", "--file", str(inv_a4), "--id", "white_1", "--code", "10100", "--qty", "1", "--remain-grams", "500"], capsys)
+    _run_cli(["add", "--file", str(inv_a4), "--id", "white_2", "--code", "10100", "--qty", "1", "--remain-grams", "500"], capsys)
+    _run_cli(["pin-slot", "--file", str(inv_a4), "--slot", "A4", "--id", "white_2"], capsys)
+    scan_a4 = tmp_path / "runs_a4"
+    scan_a4.mkdir()
+    arch_a4 = scan_a4 / "slot4_print.gcode.3mf"
+    with zipfile.ZipFile(arch_a4, "w") as zf:
+        zf.writestr("Metadata/slice_info.config", '<config><plate><metadata key="index" value="1" /><filament id="4" type="PLA" color="#FFFFFF" used_g="15.0" /></plate></config>')
+    hist_a4 = tmp_path / "hist_a4.json"
+    hist_a4.write_text(
+        json.dumps({
+            "snapshots": [
+                {
+                    "observed_at": "2026-12-18T03:00:00Z",
+                    "job_name": "slot4_print",
+                    "ams_slots": [
+                        {"slot": 1, "label": "A1", "present": True, "hex": "#000000", "type": "PLA", "state": 11},
+                        {"slot": 2, "label": "A2", "present": True, "hex": "#C12E1F", "type": "PLA", "state": 11},
+                        {"slot": 3, "label": "A3", "present": True, "hex": "#0A2989", "type": "PLA", "state": 11},
+                    ],
+                }
+            ],
+            "jobs": [{"job_key": "job_a4_pin", "name": "slot4_print"}],
+        }),
+        encoding="utf-8",
+    )
+    rc, rec_a4 = _run_cli(
+        ["reconcile-history", "--file", str(inv_a4), "--snapshots-json", str(hist_a4), "--scan-3mf-dir", str(scan_a4), "--apply-usage"],
+        capsys,
+    )
+    assert rc == 0 and len(rec_a4["applied_usage"]) == 1
+    assert rec_a4["applied_usage"][0]["spool_id"] == "white_2"
+    saved_a4 = {sp["id"]: sp["remain_grams"] for sp in json.loads(inv_a4.read_text())["spools"]}
+    assert saved_a4["white_2"] == 485.0 and saved_a4["white_1"] == 500.0

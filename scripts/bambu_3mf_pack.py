@@ -472,8 +472,9 @@ def max_filaments_per_layer(bands: Sequence[Tuple[float, float, FrozenSet[int]]]
 
 
 def _part_layer_bands(zf: zipfile.ZipFile, ms_root: Optional[ET.Element]) -> List[Tuple[float, float, FrozenSet[int]]]:
-    """(z_min, z_max, filaments) for every part on the plate, read back from a packed .3mf."""
-    if ms_root is None or "3D/3dmodel.model" not in zf.namelist():
+    """(z_min, z_max, filaments) for every part on the plate, walking root meshes and nested components."""
+    archive_names = set(zf.namelist())
+    if ms_root is None or "3D/3dmodel.model" not in archive_names:
         return []
     ns_core = "{http://schemas.microsoft.com/3dmanufacturing/core/2015/02}"
     ns_prod = "{http://schemas.microsoft.com/3dmanufacturing/production/2015/06}"
@@ -486,36 +487,70 @@ def _part_layer_bands(zf: zipfile.ZipFile, ms_root: Optional[ET.Element]) -> Lis
             pmeta = {m.attrib.get("key"): m.attrib.get("value") for m in part.findall("metadata")}
             parts[part.attrib.get("id", "")] = int(pmeta.get("extruder") or default)
         extruders[obj.attrib.get("id", "")] = {**parts, "": default}
-    meshes: Dict[Tuple[str, str], Tuple[List[float], FrozenSet[int]]] = {}
-    for name in zf.namelist():
-        if not name.endswith(".model") or name == "3D/3dmodel.model":
+
+    model_objects: Dict[Tuple[str, str], ET.Element] = {}
+    meshes: Dict[Tuple[str, str], Tuple[List[Tuple[float, float, float]], FrozenSet[int]]] = {}
+    root_xml: Optional[ET.Element] = None
+    for name in sorted(archive_names):
+        if not name.endswith(".model"):
             continue
-        for obj in ET.fromstring(zf.read(name)).findall(f".//{ns_core}object"):
+        tree = ET.fromstring(zf.read(name))
+        if name == "3D/3dmodel.model":
+            root_xml = tree
+        for obj in tree.findall(f".//{ns_core}object"):
+            cur_id = obj.attrib.get("id", "")
+            model_objects[(name, cur_id)] = obj
             mesh = obj.find(f"{ns_core}mesh")
             if mesh is None:
                 continue
             pts = [(float(v.attrib["x"]), float(v.attrib["y"]), float(v.attrib["z"])) for v in mesh.iter(f"{ns_core}vertex")]
+            if not pts:
+                continue
             painted = frozenset(
                 PAINT_CODE_TO_SLOT[t.attrib["paint_color"]]
                 for t in mesh.iter(f"{ns_core}triangle")
                 if t.attrib.get("paint_color") in PAINT_CODE_TO_SLOT
             )
-            meshes[(name, obj.attrib.get("id", ""))] = (pts, painted)
-    root = ET.fromstring(zf.read("3D/3dmodel.model"))
-    objects = {o.attrib.get("id", ""): o for o in root.findall(f".//{ns_core}resources/{ns_core}object")}
+            meshes[(name, cur_id)] = (pts, painted)
+
+    if root_xml is None:
+        return []
+
+    def _collect_parts(
+        model_path: str,
+        cur_id: str,
+        visited: FrozenSet[Tuple[str, str]],
+    ) -> List[Tuple[List[Tuple[float, float, float]], FrozenSet[int], str]]:
+        norm_path = model_path.lstrip("/")
+        key = (norm_path, cur_id)
+        if key in visited:
+            return []
+        obj_el = model_objects.get(key)
+        if obj_el is None:
+            return []
+        collected: List[Tuple[List[Tuple[float, float, float]], FrozenSet[int], str]] = []
+        direct = meshes.get(key)
+        if direct is not None:
+            collected.append((direct[0], direct[1], cur_id))
+        next_visited = visited | {key}
+        comps_el = obj_el.find(f"{ns_core}components")
+        if comps_el is not None:
+            for comp in comps_el.findall(f"{ns_core}component"):
+                c_path = comp.attrib.get(f"{ns_prod}path") or comp.attrib.get("path") or norm_path
+                c_id = comp.attrib.get("objectid", "")
+                c_tf = comp.attrib.get("transform", "1 0 0 0 1 0 0 0 1 0 0 0")
+                for sub_pts, sub_painted, sub_id in _collect_parts(c_path, c_id, next_visited):
+                    collected.append((_apply_affine_3x4(sub_pts, c_tf), sub_painted, sub_id))
+        return collected
+
     bands: List[Tuple[float, float, FrozenSet[int]]] = []
-    for item in root.findall(f".//{ns_core}build/{ns_core}item"):
+    for item in root_xml.findall(f".//{ns_core}build/{ns_core}item"):
         oid = item.attrib.get("objectid", "")
         item_tf = item.attrib.get("transform", "1 0 0 0 1 0 0 0 1 0 0 0")
-        comps = objects.get(oid)
-        comps = comps.find(f"{ns_core}components") if comps is not None else None
-        for comp in comps.findall(f"{ns_core}component") if comps is not None else []:
-            path = (comp.attrib.get(f"{ns_prod}path") or "").lstrip("/")
-            pid = comp.attrib.get("objectid", "")
-            pts, painted = meshes.get((path, pid), ([], frozenset()))
+        for pts, painted, pid in _collect_parts("3D/3dmodel.model", oid, frozenset()):
             if not pts:
                 continue
-            world = _apply_affine_3x4(_apply_affine_3x4(pts, comp.attrib.get("transform", "1 0 0 0 1 0 0 0 1 0 0 0")), item_tf)
+            world = _apply_affine_3x4(pts, item_tf)
             zs = [p[2] for p in world]
             slots = painted or frozenset({extruders.get(oid, {}).get(pid, extruders.get(oid, {}).get("", 1))})
             bands.append((min(zs), max(zs), slots))
@@ -1500,7 +1535,12 @@ def pack_from_manifest(
         )
 
     explicit_overrides = dict(manifest.get("project_overrides") or {})
-    deferred_override_keys = {"filament_colour", "flush_volumes_matrix"}
+    deferred_override_keys = set(PER_FILAMENT_KEYS) | {
+        "filament_colour",
+        "flush_volumes_matrix",
+        "filament_self_index",
+        "filament_dev_value_count",
+    }
     for key, val in explicit_overrides.items():
         if key in deferred_override_keys:
             continue
@@ -1686,6 +1726,18 @@ def pack_from_manifest(
                 f"expected {expected_matrix_len} ({len(profile.nozzles)} nozzle(s) x {filament_count}^2 filaments)."
             )
         proj["flush_volumes_matrix"] = list(explicit_matrix)
+    for key, val in explicit_overrides.items():
+        if key not in deferred_override_keys or key in ("filament_colour", "flush_volumes_matrix"):
+            continue
+        if key in PER_FILAMENT_KEYS and isinstance(val, list):
+            fixed = PER_FILAMENT_EXTRA_ENTRIES.get(key, 0)
+            span = len(val) - fixed
+            if len(val) != 1 and (span <= 0 or span % filament_count != 0):
+                raise ValueError(
+                    f"project_overrides[{key!r}] has {len(val)} entries; expected 1 or "
+                    f"{f'{fixed} + ' if fixed else ''}a positive multiple of {filament_count} filaments."
+                )
+        proj[key] = list(val) if isinstance(val, list) else (val if isinstance(val, dict) else str(val))
 
     # Multi-nozzle printers: pin each filament to the nozzle its spool feeds, or leave it to Bambu Studio.
     filament_map_mode = bambu_printers.FILAMENT_MAP_MODE_AUTO
