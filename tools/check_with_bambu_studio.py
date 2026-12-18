@@ -88,16 +88,19 @@ CASES: List[Dict[str, Any]] = [
     {"name": "p2s 2 colors", "printer": "p2s", "slots": [1, 2]},
     {"name": "p2s 3 AMS, 12 colors", "printer": "p2s", "slots": list(range(1, 13)), "x0": 40},
     {"name": "a1 4 colors (AMS lite)", "printer": "a1", "slots": [1, 2, 3, 4]},
-    {"name": "h2d 2 nozzles", "printer": "h2d", "slots": [1, 5], "filament_nozzles": "1:R,5:L"},
-    {"name": "h2c 2 nozzles", "printer": "h2c", "slots": [1, 5], "filament_nozzles": "1:R,5:L"},
+    {"name": "a1 4 AMS + external slot 5", "printer": "a1", "slots": [1, 2, 5]},
+    {"name": "h2d 2 nozzles", "printer": "h2d", "slots": [1, 5], "filament_nozzles": "1:R,5:L", "min_groups": 2},
+    {"name": "h2c 2 nozzles", "printer": "h2c", "slots": [1, 5], "filament_nozzles": "1:R,5:L", "min_groups": 2},
     {"name": "h2c hueforge 0.08", "printer": "h2c", "slots": [1, 2, 3, 4], "filament_nozzles": "R,R,R,R", "mode": "hueforge"},
-    {"name": "h2c 4 colors, 1 hotend", "printer": "h2c", "slots": [1, 2, 3, 4], "filament_nozzles": "R,R,R,R"},
-    {"name": "h2c 4 colors, 4 hotends", "printer": "h2c", "slots": [1, 2, 3, 4], "filament_nozzles": "R,R,R,R", "hotends": 4},
-    {"name": "h2c 0.2 nozzle", "printer": "h2c", "nozzle": "0.2", "slots": [1, 2, 5], "filament_nozzles": "1:R,2:R,5:L", "hotends": 2},
-    {"name": "h2c 0.6 nozzle", "printer": "h2c", "nozzle": "0.6", "slots": [1, 2, 5], "filament_nozzles": "1:R,2:R,5:L", "hotends": 2},
-    {"name": "h2c 0.8 nozzle", "printer": "h2c", "nozzle": "0.8", "slots": [1, 2, 5], "filament_nozzles": "1:R,2:R,5:L", "hotends": 2},
-    {"name": "h2c 2 x AMS 2 Pro + AMS HT", "printer": "h2c", "slots": list(range(1, 10)), "ams_status": "ultimate", "hotends": 6},
-    {"name": "h2c 24 slots", "printer": "h2c", "slots": list(range(1, 25)), "filament_nozzles": ",".join(["R"] * 16 + ["L"] * 8), "hotends": 6, "cols": 8},
+    {"name": "h2c 4 colors, 1 hotend", "printer": "h2c", "slots": [1, 2, 3, 4], "filament_nozzles": "R,R,R,R", "expected_groups": 1},
+    {"name": "h2c 4 colors, 4 hotends", "printer": "h2c", "slots": [1, 2, 3, 4], "filament_nozzles": "R,R,R,R", "hotends": 4, "expected_groups": 4},
+    {"name": "h2c mixed flow 2+1hf", "printer": "h2c", "slots": [1, 2, 5], "filament_nozzles": "1:R,2:R,5:L", "hotends": "2+1hf", "min_groups": 3},
+    {"name": "h2c 0.2 nozzle", "printer": "h2c", "nozzle": "0.2", "slots": [1, 2, 5], "filament_nozzles": "1:R,2:R,5:L", "hotends": 2, "min_groups": 3},
+    {"name": "h2c 0.6 nozzle", "printer": "h2c", "nozzle": "0.6", "slots": [1, 2, 5], "filament_nozzles": "1:R,2:R,5:L", "hotends": 2, "min_groups": 3},
+    {"name": "h2c 0.8 nozzle", "printer": "h2c", "nozzle": "0.8", "slots": [1, 2, 5], "filament_nozzles": "1:R,2:R,5:L", "hotends": 2, "min_groups": 3},
+    {"name": "h2c 2 x AMS 2 Pro + AMS HT", "printer": "h2c", "slots": list(range(1, 10)), "ams_status": "ultimate", "hotends": 6, "min_groups": 7},
+    {"name": "h2c 24 slots", "printer": "h2c", "slots": list(range(1, 25)), "filament_nozzles": ",".join(["R"] * 16 + ["L"] * 8), "hotends": 6, "cols": 8, "min_groups": 7},
+    {"name": "h2c 26 slots (with Ext-L/R)", "printer": "h2c", "slots": [1, 25, 26], "filament_nozzles": "1:R,25:L,26:R", "hotends": 2, "min_groups": 3},
 ]
 
 
@@ -131,12 +134,22 @@ def run_case(case: Dict[str, Any], studio: Path, workdir: Path) -> Dict[str, Any
     except json.JSONDecodeError:
         return {**result, "ok": False, "detail": f"slice gate output unreadable: {(proc.stdout + proc.stderr)[-300:]}"}
     summary = verdict.get("slice_summary") or {}
-    blockers = [b for b in verdict.get("blockers") or [] if THUMBNAIL_BLOCKER not in b]
+    raw_blockers = list(verdict.get("blockers") or [])
+    # macOS Bambu Studio renders plate_1.png reliably; only suppress the missing-thumbnail blocker on headless Linux.
+    blockers = [b for b in raw_blockers if sys.platform == "darwin" or THUMBNAIL_BLOCKER not in b]
     groups = ""
+    group_map: Dict[str, str] = {}
     sliced = verdict.get("exported_3mf_path")
     if sliced and Path(sliced).is_file():
         info = zipfile.ZipFile(sliced).read("Metadata/slice_info.config").decode("utf-8", "replace")
-        groups = " ".join(f"{f}>{g}" for f, g in re.findall(r'<filament id="(\d+)"[^>]*group_id="(\d+)"', info))
+        pairs = re.findall(r'<filament id="(\d+)"[^>]*group_id="(\d+)"', info)
+        groups = " ".join(f"{f}>{g}" for f, g in pairs)
+        group_map = dict(pairs)
+    distinct_groups = len(set(group_map.values()))
+    if "expected_groups" in case and distinct_groups != case["expected_groups"]:
+        blockers.append(f"expected {case['expected_groups']} distinct hotend group(s), got {distinct_groups} ({groups})")
+    if "min_groups" in case and distinct_groups < case["min_groups"]:
+        blockers.append(f"expected >= {case['min_groups']} distinct hotend group(s), got {distinct_groups} ({groups})")
     ok = audit["verdict"] == "PROCEED" and summary.get("return_code") == 0 and not summary.get("warning_message") and not blockers
     detail = (
         f"rc={summary.get('return_code')} {summary.get('prediction_seconds', 0) // 60}min {summary.get('weight_g')}g "

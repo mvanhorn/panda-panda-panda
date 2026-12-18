@@ -11,7 +11,7 @@ python3 "$SCRIPTS_ROOT/bambu_printers.py" --printer h2d
 | Nozzles | 1 | 2 (left = Bambu Studio extruder 1, right = extruder 2) | 2, same numbering; the right nozzle swaps between up to 6 Vortek hotends | 1 |
 | Plate | `256 x 256 mm` | `350 x 320 mm` | `330 x 320 mm` | `256 x 256 mm` |
 | Reach | whole plate, `256 mm` tall | left nozzle X `0-325`, `320 mm` tall; right nozzle X `25-350`, `325 mm` tall | left nozzle X `0-325`, `320 mm` tall; right nozzle X `25-330`, `325 mm` tall | whole plate, `256 mm` tall |
-| AMS slots | up to 20 (4 AMS 2 Pro + 4 AMS HT) | up to 24 (4 AMS 2 Pro + 8 AMS HT) | up to 24 (4 AMS 2 Pro + 8 AMS HT) | 4 (one AMS lite) |
+| AMS slots | up to 20 (4 AMS 2 Pro + 4 AMS HT) + 1 external (`Ext`) | up to 24 (4 AMS 2 Pro + 8 AMS HT) + 2 external (`Ext-L`, `Ext-R`) | up to 24 (4 AMS 2 Pro + 8 AMS HT) + 2 external (`Ext-L`, `Ext-R`) | 4 (one AMS lite) + 1 external (`Ext`) |
 | Template filaments | 4 | 8 | 8 (pack adds rows for higher slots) | 4 |
 | Nozzle sizes | 0.4 | 0.4 | 0.2, 0.4, 0.6, 0.8 (`--nozzle`) | 0.4 |
 | Presets | `@BBL P2S` | `@BBL H2D` | `@BBL H2C` | `@BBL A1` |
@@ -54,7 +54,7 @@ python3 "$SCRIPTS_ROOT/bambu_3mf_pack.py" pack \
 python3 "$SCRIPTS_ROOT/bambu_3mf_pack.py" audit --input "$PACKED_3MF"
 ```
 
-When the printer is unreachable or a spool sits on an external holder, pin nozzles by hand instead of `--ams-status`: `--filament-nozzles "1:right,2:right,5:left"` (or `"filament_nozzles": {"1": "right", "5": "left"}` in the manifest). Every filament the plate uses must be listed.
+When the printer is unreachable (or when a unit sits behind a Filament Track Switch with no fixed nozzle), pin nozzles by hand instead of `--ams-status`: `--filament-nozzles "1:right,2:right,5:left"` (or `"filament_nozzles": {"1": "right", "5": "left"}` in the manifest). External spools reported by `bambu_preflight.py status` (`Ext-L` / `Ext-R`) are already mapped automatically by `--ams-status`. Every filament the plate uses must be listed.
 
 `bambu_slice_gate.py slice --check-runway` compares the nozzle each filament was sliced for against the live AMS and blocks on a mismatch or missing assignment. For standalone H2D runway checks, pass the sliced `.gcode.3mf` to `--sliced`. A `result.json` file contains gram totals but lacks the nozzle map.
 
@@ -69,12 +69,12 @@ The H2C follows every H2D rule above (pin filaments with `--ams-status`, global 
 
 5. **Nozzle sizes.** `pack --nozzle 0.2|0.6|0.8` (manifest `"nozzle"`, or `$PANDA_NOZZLE`) switches to that size's presets and template; every hotend in the print must be that size, because Bambu Studio cannot mix diameters. Presets: 0.2 mm `0.08mm High Quality` (HueForge), `0.10mm Standard` (art), `0.12mm Balanced Quality` (functional); 0.6 mm `0.18mm`/`0.24mm Balanced Quality`, `0.24mm Balanced Strength`, `0.30mm Standard`; 0.8 mm `0.24mm`/`0.32mm Balanced Quality`, `0.32mm Balanced Strength`, `0.40mm Standard`. HueForge is refused on 0.6 and 0.8 (their thinnest layers are 0.12 and 0.16 mm).
 6. **2 x AMS 2 Pro + 1 x AMS HT (Ultimate combo).** Recommended wiring: both AMS 2 Pros on the right (Vortek) nozzle, the HT on the left. `status` then reports `A1-A4`, `B1-B4` (slots 1-8, right) and `HT-A` (slot 9, left). Pack with `--ams-status status.json --hotends N`; the template grows to 9 filaments and each filament is pinned to its unit's nozzle. Unit letters follow the data-cable chain, not physical position, so always read them from `status`.
-7. **External spools.** External spools count too. `status` adds each external spool as a slot after the AMS and AMS HT slots: on the H2D and H2C `Ext-L` (left nozzle) then `Ext-R` (right nozzle), on single-nozzle printers one `Ext`. An external spool reports no remaining weight, so `--check-runway` returns `UNKNOWN_RUNWAY` for it: confirm by hand that it holds enough.
-7. **Filament Track Switch is not supported yet.** A unit behind the switch reports no fixed nozzle; pin its filaments by hand with `--filament-nozzles`.
+7. **External spools.** External spools count too. `status` adds each external spool as a slot after the AMS and AMS HT slots: on the H2D and H2C `Ext-L` (left nozzle) then `Ext-R` (right nozzle), on single-nozzle printers one `Ext`. External slots count toward usable project slots (A1 up to 5, P2S up to 21, H2D/H2C up to 26), and `--ams-status` pins their nozzles and syncs their colors automatically. An external spool reports no remaining weight, so `--check-runway` returns `UNKNOWN_RUNWAY` for it: confirm by hand that it holds enough.
+8. **Filament Track Switch is not supported yet.** A unit behind the switch reports no fixed nozzle; pin its filaments by hand with `--filament-nozzles`.
 
 ## Several AMS units (all printers)
 
-Slots are global: four-slot units first in the order the printer reports them (`A` = 1-4, `B` = 5-8, `C` = 9-12, `D` = 13-16), then each single-slot AMS HT. `pack` grows the bundled template to the highest slot a plate uses (up to the printer's limit) by copying filament 1's settings, and `--ams-status` fills in the real colors and nozzles. Many filaments make Bambu Studio's prime tower bigger (about `19 mm x sqrt(filaments) x (0.24 / layer height)^(1/3)` per side, brim included); `pack` moves it back onto the plate when it would overhang, and `audit` checks parts against that footprint. Paint codes past slot 16 use Bambu Studio's longer form (`17` = `EC`, `18` = `0FC`); `--remap` accepts bare slot numbers except `8` (write `s8`).
+Slots are global: four-slot units first in the order the printer reports them (`A` = 1-4, `B` = 5-8, `C` = 9-12, `D` = 13-16), then each single-slot AMS HT, then external spools (`Ext-L`/`Ext-R` or `Ext`). `pack` grows the bundled template to the highest slot a plate uses (up to the printer's total AMS + external limit) by copying filament 1's settings, and `--ams-status` fills in the real loaded spool colors (on both single-nozzle and multi-nozzle printers) and nozzles (on dual-nozzle printers). Many filaments make Bambu Studio's prime tower bigger (about `19 mm x sqrt(filaments) x (0.24 / layer height)^(1/3)` per side, brim included); `pack` moves it back onto the plate when it would overhang, and `audit` checks parts against that footprint. Paint codes past slot 16 use Bambu Studio's longer form (`17` = `EC`, `18` = `0FC`); `--remap` accepts bare slot numbers except `8` (write `s8`).
 
 ## Adding a printer
 

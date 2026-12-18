@@ -340,9 +340,32 @@ def test_h2c_pack_and_audit_other_nozzle_sizes(tmp_path: Path) -> None:
 
 
 def test_audit_flags_a_nozzle_size_without_a_profile(tmp_path: Path) -> None:
+    import zipfile
+
+    # Packing rejects a project_overrides nozzle diameter that disagrees with the target profile or mixes diameters.
+    with pytest.raises(ValueError, match="Mixed nozzle diameters"):
+        bambu_3mf_pack.pack_from_manifest(
+            _manifest(tmp_path, [1], project_overrides={"nozzle_diameter": ["0.6"]}), tmp_path / "bad_mix.3mf"
+        )
+    with pytest.raises(ValueError, match="does not match target Bambu Lab P2S"):
+        bambu_3mf_pack.pack_from_manifest(
+            _manifest(tmp_path, [1], project_overrides={"nozzle_diameter": ["0.6"], "extruder_nozzle_diameter": ["0.6"]}),
+            tmp_path / "bad.3mf",
+        )
+    # An externally edited .3mf with an unbundled nozzle size is blocked by audit.
     out = tmp_path / "p.3mf"
-    bambu_3mf_pack.pack_from_manifest(_manifest(tmp_path, [1], project_overrides={"nozzle_diameter": ["0.6"]}), out)
-    audit = bambu_3mf_pack.audit_3mf(out)
+    bambu_3mf_pack.pack_from_manifest(_manifest(tmp_path, [1]), out)
+    patched = tmp_path / "p_patched.3mf"
+    with zipfile.ZipFile(out, "r") as zin, zipfile.ZipFile(patched, "w") as zout:
+        for item in zin.infolist():
+            data = zin.read(item.filename)
+            if item.filename == "Metadata/project_settings.config":
+                cfg = json.loads(data.decode("utf-8"))
+                cfg["nozzle_diameter"] = ["0.6"]
+                cfg["extruder_nozzle_diameter"] = ["0.6"]
+                data = json.dumps(cfg).encode("utf-8")
+            zout.writestr(item, data)
+    audit = bambu_3mf_pack.audit_3mf(patched)
     assert audit["verdict"] == "BLOCKED"
     assert any("set up for a 0.6 mm nozzle, which has no bundled Bambu Lab P2S profile" in e for e in audit["errors"])
 
@@ -417,15 +440,26 @@ def test_h2c_two_ams_pro_and_one_ams_ht(tmp_path: Path) -> None:
 
 
 def test_filament_slots_up_to_the_printer_ams_limit(tmp_path: Path) -> None:
-    h2c, p2s = bambu_printers.get_printer("h2c"), bambu_printers.get_printer("p2s")
-    assert (h2c.max_filaments, p2s.max_filaments) == (24, 20)  # 4 AMS 2 Pro + 8 / 4 AMS HT
+    h2c, p2s, a1 = (
+        bambu_printers.get_printer("h2c"),
+        bambu_printers.get_printer("p2s"),
+        bambu_printers.get_printer("a1"),
+    )
+    assert (h2c.max_ams_filaments, p2s.max_ams_filaments, a1.max_ams_filaments) == (24, 20, 4)
+    assert (h2c.max_filaments, p2s.max_filaments, a1.max_filaments) == (26, 21, 5)  # includes external spool holders
     proj = _template()
-    added = bambu_3mf_pack.grow_filaments(proj, h2c, 24)
-    assert added == list(range(9, 25)) and len(proj["filament_colour"]) == 24
-    assert len(set(c.upper() for c in proj["filament_colour"])) == 24  # every new slot gets its own default color
+    added = bambu_3mf_pack.grow_filaments(proj, h2c, 26)
+    assert added == list(range(9, 27)) and len(proj["filament_colour"]) == 26
+    assert len(set(c.upper() for c in proj["filament_colour"])) == 26  # every new slot gets its own default color
     with pytest.raises(ValueError, match="past what Bambu Lab H2C can feed"):
-        bambu_3mf_pack.grow_filaments(_template(), h2c, 25)
+        bambu_3mf_pack.grow_filaments(_template(), h2c, 27)
     assert bambu_3mf_pack.grow_filaments(_template(), h2c, 8) == []
+
+    # Oversized custom template still cannot bypass printer limits.
+    oversized = _template()
+    oversized["filament_colour"] = ["#FFFFFF"] * 30
+    with pytest.raises(ValueError, match="past what Bambu Lab H2C can feed"):
+        bambu_3mf_pack.grow_filaments(oversized, h2c, 27)
 
     # A P2S plate with a third AMS: the one-value P2S settings stay shared.
     out = tmp_path / "p2s.3mf"
@@ -618,3 +652,252 @@ def test_hotends_by_flow_type(tmp_path: Path) -> None:
     assert proj["extruder_nozzle_slot"] == ["0", "1", "2", "3"]
     with pytest.raises(ValueError, match="holds 1-6 hotends, not 7"):
         bambu_3mf_pack.pack_from_manifest(_manifest(tmp_path, [1]), tmp_path / "x.3mf", printer="h2c", hotends="4+3hf")
+
+
+# --- Greptile & cross-model review regressions ---
+
+
+def test_external_slots_pack_at_printer_max_for_a1_p2s_and_full_h2c(tmp_path: Path) -> None:
+    from test_h2d_printer import _tray
+
+    # A1: 1 AMS lite (slots 1-4) + external spool (slot 5) packs, syncs color, and audits cleanly; slot 6 fails.
+    a1_raw = {
+        "state": "IDLE",
+        "printer": {"model": "N2S"},
+        "ams": {
+            "ams": {"ams": [{"id": "0", "info": "1002", "tray": [_tray(i, color="FFFFFFFF") for i in range(4)]}], "tray_exist_bits": "f"},
+            "vt_tray": {"id": "254", "tray_type": "PETG", "tray_color": "AA3344FF", "remain": -1, "tray_weight": "0"},
+        },
+    }
+    a1_status = bambu_preflight.normalize_printer_status(a1_raw, printer="a1")
+    assert a1_status["ams_slots"][-1]["slot"] == 5 and a1_status["ams_slots"][-1]["label"] == "Ext"
+    a1_out = tmp_path / "a1_ext.3mf"
+    a1_res = bambu_3mf_pack.pack_from_manifest(_manifest(tmp_path, [1, 5]), a1_out, printer="a1", ams_status=a1_status)
+    assert 5 in a1_res["filament_colors_synced"]
+    assert _project(a1_out)["filament_colour"][4] == "#AA3344"
+    assert bambu_3mf_pack.audit_3mf(a1_out)["verdict"] == "PROCEED"
+    with pytest.raises(ValueError, match=r"1 AMS lite x 4 \+ 1 external = 5 slots"):
+        bambu_3mf_pack.pack_from_manifest(_manifest(tmp_path, [1, 6]), tmp_path / "a1_bad.3mf", printer="a1")
+
+    # Fully populated H2C: 4 AMS 2 Pro (1-16) + 8 AMS HT (17-24) + Ext-L (25) + Ext-R (26).
+    full_units = [{"id": str(u), "info": "2003", "tray": [_tray(i) for i in range(4)]} for u in range(4)]
+    full_units += [{"id": str(128 + h), "info": "2104", "tray": [_tray(0)]} for h in range(8)]
+    full_h2c_raw = {
+        "state": "IDLE",
+        "printer": {"model": "O1C2"},
+        "ams": {
+            "ams": {"ams": full_units, "tray_exist_bits": "ffffff"},
+            "vir_slot": [
+                {"id": "254", "tray_type": "PLA", "tray_color": "11AA22FF", "remain": -1, "tray_weight": "0"},
+                {"id": "255", "tray_type": "PLA", "tray_color": "2233BBFF", "remain": -1, "tray_weight": "0"},
+            ],
+        },
+    }
+    full_status = bambu_preflight.normalize_printer_status(full_h2c_raw)
+    ext_map = {s["slot"]: (s["label"], s["nozzle"]) for s in full_status["ams_slots"] if s["ams_type"] == "external"}
+    assert ext_map == {25: ("Ext-L", "left"), 26: ("Ext-R", "right")}
+    h2c_out = tmp_path / "h2c_full_ext.3mf"
+    res = bambu_3mf_pack.pack_from_manifest(_manifest(tmp_path, [1, 25, 26]), h2c_out, printer="h2c", ams_status=full_status)
+    assert res["filament_nozzles"] == {"1": "right", "25": "left", "26": "right"}
+    proj = _project(h2c_out)
+    assert proj["filament_colour"][24] == "#11AA22" and proj["filament_colour"][25] == "#2233BB"
+    assert bambu_3mf_pack.audit_3mf(h2c_out)["verdict"] == "PROCEED"
+
+
+def test_single_nozzle_ams_status_syncs_grown_colors_and_preserves_overrides(tmp_path: Path) -> None:
+    from test_h2d_printer import _tray
+
+    # P2S with 3 AMS units (12 slots): slot 12 live color must replace EXTRA_SLOT_COLORS and update flush matrix.
+    raw = {
+        "state": "IDLE",
+        "printer": {"model": "N7"},
+        "ams": {
+            "ams": {
+                "ams": [
+                    {"id": "0", "info": "1003", "tray": [_tray(i, color="FFFFFFFF") for i in range(4)]},
+                    {"id": "1", "info": "1003", "tray": [_tray(i, color="101010FF") for i in range(4)]},
+                    {"id": "2", "info": "1003", "tray": [_tray(i, color="FF00AAFF") for i in range(4)]},
+                ],
+                "tray_exist_bits": "fff",
+            }
+        },
+    }
+    status = bambu_preflight.normalize_printer_status(raw, printer="p2s")
+    out = tmp_path / "p2s_12.3mf"
+    res = bambu_3mf_pack.pack_from_manifest(_manifest(tmp_path, [1, 12]), out, printer="p2s", ams_status=status)
+    assert 12 in res["filament_colors_synced"]
+    proj = _project(out)
+    assert proj["filament_colour"][11] == "#FF00AA"
+    assert proj["flush_volumes_matrix"] == bambu_3mf_pack.build_flush_matrix(proj["filament_colour"], [110.0])
+
+    # Explicit flush_volumes_matrix and filament_colour overrides are preserved even when growing past template slots.
+    custom_colors = [f"#{i:02X}2233" for i in range(1, 7)]
+    custom_matrix = ["0" if i == j else "123" for i in range(6) for j in range(6)]
+    out_ov = tmp_path / "p2s_override.3mf"
+    res_ov = bambu_3mf_pack.pack_from_manifest(
+        _manifest(tmp_path, [1, 6], project_overrides={"filament_colour": custom_colors, "flush_volumes_matrix": custom_matrix}),
+        out_ov,
+        printer="p2s",
+        ams_status=status,
+    )
+    assert res_ov["filament_colors_synced"] == []
+    proj_ov = _project(out_ov)
+    assert proj_ov["filament_colour"] == custom_colors
+    assert proj_ov["flush_volumes_matrix"] == custom_matrix
+    assert bambu_3mf_pack.audit_3mf(out_ov)["verdict"] == "PROCEED"
+
+
+def test_custom_template_nozzle_validation_and_mixed_diameters(tmp_path: Path) -> None:
+    h2c_04 = bambu_printers.template_path(bambu_printers.get_printer("h2c", "0.4"))
+    h2c_06 = bambu_printers.template_path(bambu_printers.get_printer("h2c", "0.6"))
+
+    # Both with and without --printer, requesting 0.6 against a 0.4 custom template is rejected.
+    with pytest.raises(ValueError, match="set up for a 0.4 mm nozzle but the plate targets 0.6 mm"):
+        bambu_3mf_pack.pack_from_manifest(_manifest(tmp_path, [1]), tmp_path / "a.3mf", printer="h2c", nozzle="0.6", template_json=h2c_04)
+    with pytest.raises(ValueError, match="set up for a 0.4 mm nozzle but the plate targets 0.6 mm"):
+        bambu_3mf_pack.pack_from_manifest(_manifest(tmp_path, [1]), tmp_path / "b.3mf", nozzle="0.6", template_json=h2c_04)
+
+    # Passing --printer h2c with a 0.6 custom template (no --nozzle) inherits 0.6 cleanly.
+    out6 = tmp_path / "c.3mf"
+    res6 = bambu_3mf_pack.pack_from_manifest(_manifest(tmp_path, [1]), out6, printer="h2c", template_json=h2c_06)
+    assert res6["nozzle_mm"] == "0.6" and "0.6 nozzle" in res6["preset"]
+    assert bambu_3mf_pack.audit_3mf(out6)["verdict"] == "PROCEED"
+
+    # Lossy rounding (0.44 -> 0.4) and mixed nozzle arrays (["0.4", "0.8"]) are rejected.
+    assert bambu_printers.normalize_nozzle("0.44") == "0.44"
+    with pytest.raises(ValueError, match="No 0.44 mm nozzle profile"):
+        bambu_printers.get_printer("h2c", "0.44")
+    with pytest.raises(ValueError, match="positive finite"):
+        bambu_printers.normalize_nozzle("nan")
+    mixed_tpl = tmp_path / "mixed.json"
+    tpl_data = _template()
+    tpl_data["nozzle_diameter"] = ["0.4", "0.8"]
+    mixed_tpl.write_text(json.dumps(tpl_data), encoding="utf-8")
+    with pytest.raises(ValueError, match="Mixed nozzle diameters"):
+        bambu_3mf_pack.pack_from_manifest(_manifest(tmp_path, [1]), tmp_path / "d.3mf", printer="h2c", template_json=mixed_tpl)
+
+
+def test_cad_preview_keeps_plate_nozzle_with_printer_flag_and_checks_individual_nozzles(tmp_path: Path) -> None:
+    from test_h2d_printer import _box_stl
+
+    plate = tmp_path / "n8.3mf"
+    bambu_3mf_pack.pack_from_manifest(_manifest(tmp_path, [1]), plate, printer="h2c", nozzle="0.8")
+    # Passing --printer h2c must NOT reset the packed 0.8 mm plate back to 0.4 mm (min_wall 2.0, not 1.0).
+    res = bambu_cad_preview.inspect_cad(plate, render_png=False, receipt_path=tmp_path / "r1.json", profile="simple-block", printer="h2c")
+    assert res["nozzle_mm"] == 0.8 and res["min_wall_mm"] == 2.0
+    # Explicit --nozzle still overrides.
+    res_ov = bambu_cad_preview.inspect_cad(
+        plate, render_png=False, receipt_path=tmp_path / "r2.json", profile="simple-block", printer="h2c", nozzle_mm=0.4
+    )
+    assert res_ov["nozzle_mm"] == 0.4 and res_ov["min_wall_mm"] == 1.0
+
+    # H2C right nozzle is 325mm tall (305x320x325) while left is 320mm tall (325x320x320):
+    # a 20x20x322mm part fits the right nozzle (warn, not fail); a 310x310x322mm part fits neither (fail).
+    def bv_rules(size: tuple) -> List[tuple]:
+        stl = _box_stl(tmp_path / f"b_{size[0]}_{size[2]}.stl", *size)
+        rep = bambu_cad_preview.inspect_cad(stl, render_png=False, receipt_path=tmp_path / "rb.json", profile="simple-block", printer="h2c")
+        return [(f["rule"], f["severity"]) for f in rep["findings"] if f["rule"] == "build_volume"]
+
+    assert bv_rules((20.0, 20.0, 322.0)) == [("build_volume", "warn")]
+    assert bv_rules((310.0, 310.0, 322.0)) == [("build_volume", "fail")]
+
+
+def test_external_spool_edge_cases_raw_mqtt_and_runway_printer_mismatch(tmp_path: Path) -> None:
+    from test_h2d_printer import _tray
+
+    # Active state=11 with transparent color 00000000 and missing tray_weight must NOT be ready, black, or 1000g.
+    bad_ext = bambu_preflight.normalize_printer_status(
+        {
+            "printer": {"model": "O1C2"},
+            "ams": {
+                "vir_slot": [
+                    {"id": "254", "state": 11, "tray_type": "PLA", "tray_color": "00000000", "remain": 100, "tag_uid": "AABBCCDD"},
+                    {"id": "255", "state": 0, "tray_type": "PLA", "tray_color": "000000FF", "remain": 100},
+                ]
+            },
+        }
+    )
+    ext_l, ext_r = bad_ext["ams_slots"][0], bad_ext["ams_slots"][1]
+    assert ext_l["needs_manual_assignment"] is True
+    assert ext_l["slot_assignment_source"] == "unassigned"
+    assert ext_l["rfid_verified"] is False
+    assert ext_l["hex"] == ""
+    assert ext_l["remain_unknown"] is True and ext_l["remain_grams"] is None
+    # Genuine opaque black (#000000FF) with missing weight is ready, keeps #000000, but remains unknown weight.
+    assert ext_r["needs_manual_assignment"] is False
+    assert ext_r["hex"] == "#000000"
+    assert ext_r["remain_unknown"] is True and ext_r["remain_grams"] is None
+    # Runway blocks the unassigned transparent external spool and returns UNKNOWN_RUNWAY for genuine black.
+    rw_bad = bambu_preflight.evaluate_runway({1: 5.0}, bad_ext, filament_nozzles={1: LEFT})
+    assert rw_bad["verdict"] == "BLOCKED"
+    rw_blk = bambu_preflight.evaluate_runway({2: 5.0}, bad_ext, filament_nozzles={2: RIGHT})
+    assert rw_blk["verdict"] == "UNKNOWN_RUNWAY"
+
+    # Raw MQTT top-level ams list + right-only vir_slot preserves AMS units AND keeps Ext-R label even without model.
+    raw_mqtt = {
+        "ams": {
+            "ams": [{"id": "0", "info": "2003", "tray": [_tray(i) for i in range(4)]}],
+            "tray_exist_bits": "f",
+        },
+        "vir_slot": [{"id": "255", "tray_type": "PLA", "tray_color": "FFFFFFFF", "remain": -1}],
+    }
+    norm_mqtt = bambu_preflight.normalize_printer_status(raw_mqtt)
+    assert [s["label"] for s in norm_mqtt["ams_slots"]] == ["A1", "A2", "A3", "A4", "Ext-R"]
+
+    # Runway blocks when plate printer (h2c) disagrees with live status printer (h2d).
+    h2d_live = bambu_preflight.normalize_printer_status(_h2d_raw_status(model="O1D"))
+    mismatch = bambu_preflight.evaluate_runway({1: 5.0}, h2d_live, filament_nozzles={1: RIGHT}, printer="h2c")
+    assert mismatch["verdict"] == "BLOCKED"
+    assert any("Bambu Lab H2C" in b and "Bambu Lab H2D" in b for b in mismatch["blockers"])
+
+
+def test_overridden_filament_type_paint_slot_audit_and_prime_tower_clamping(tmp_path: Path) -> None:
+    import zipfile
+
+    # Overriding filament_type to TPU on H2C left nozzle is refused even if live status says PLA.
+    live_pla = bambu_preflight.normalize_printer_status(_h2c_raw_status())
+    with pytest.raises(ValueError, match=r"filament 5 \(TPU\) on the left nozzle"):
+        bambu_3mf_pack.pack_from_manifest(
+            _manifest(tmp_path, [1, 5], project_overrides={"filament_type": ["PLA"] * 4 + ["TPU"] + ["PLA"] * 3}),
+            tmp_path / "tpu_override.3mf",
+            printer="h2c",
+            ams_status=live_pla,
+        )
+
+    # Single-nozzle plate remapped to slot 18 without growing is caught by audit_3mf.
+    p2s_plate = tmp_path / "p2s_4.3mf"
+    bambu_3mf_pack.pack_from_manifest(_manifest(tmp_path, [1, 2]), p2s_plate, printer="p2s")
+    remapped = tmp_path / "p2s_bad18.3mf"
+    with zipfile.ZipFile(p2s_plate, "r") as zin, zipfile.ZipFile(remapped, "w") as zout:
+        for item in zin.infolist():
+            data = zin.read(item.filename)
+            if item.filename.endswith(".model") and "object_1" in item.filename:
+                text = data.decode("utf-8").replace("<triangle ", f'<triangle paint_color="{bambu_printers.paint_code(18)}" ', 1)
+                data = text.encode("utf-8")
+            zout.writestr(item, data)
+    audit_bad = bambu_3mf_pack.audit_3mf(remapped)
+    assert audit_bad["verdict"] == "BLOCKED"
+    assert 18 in audit_bad["filaments_used"]
+    assert any("outside project filament_colour count" in e for e in audit_bad["errors"])
+
+    # _fit_prime_tower handles missing wipe_tower_x/y and clamps negative positions onto the bed.
+    p2s = bambu_printers.get_printer("p2s")
+    proj_neg = {"enable_prime_tower": "1", "wipe_tower_x": ["-5.0"], "wipe_tower_y": ["-4.0"], "layer_height": "0.2"}
+    note = bambu_3mf_pack._fit_prime_tower(proj_neg, p2s, 2)
+    assert note is not None
+    box = bambu_3mf_pack._extract_prime_tower_bbox(proj_neg, p2s, 2)
+    assert box is not None and box["x_min"] >= 0.0 and box["y_min"] >= 0.0
+
+    # All 4 H2C templates preserve filament_dev_value_count sum invariants.
+    for size in ("0.2", "0.4", "0.6", "0.8"):
+        tpl = json.loads(bambu_printers.template_path(bambu_printers.get_printer("h2c", size)).read_text(encoding="utf-8"))
+        for entry in tpl["filament_dev_value_count"]:
+            key, counts = entry.split(":")
+            assert sum(int(c) for c in counts.split(",")) == len(tpl[key]), (size, key)
+            assert len(counts.split(",")) == len(tpl["filament_colour"]), (size, key)
+
+    # Guide HTML rejects out-of-palette slot references instead of wrapping modulo palette length.
+    import bambu_guide
+
+    with pytest.raises(ValueError, match="outside project filament_colour count"):
+        bambu_guide.render_webgl_guide(remapped, tmp_path / "bad_guide.html")

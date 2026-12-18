@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from decimal import Decimal, InvalidOperation
 import json
 import os
 import re
@@ -50,9 +51,19 @@ class PrinterProfile(NamedTuple):
     max_ams_ht: int = 4  # single-slot AMS HT units the printer accepts
 
     @property
-    def max_filaments(self) -> int:
-        """AMS slots the printer can feed: four per AMS 2 Pro plus one per AMS HT (P2S 20, H2D/H2C 24)."""
+    def max_ams_filaments(self) -> int:
+        """AMS slots the printer can feed: four per AMS / AMS 2 Pro plus one per AMS HT (A1 4, P2S 20, H2D/H2C 24)."""
         return 4 * self.max_ams + self.max_ams_ht
+
+    @property
+    def external_spool_slots(self) -> int:
+        """External spool holders the printer supports (one per nozzle: 1 on single-nozzle, 2 on dual-nozzle)."""
+        return len(self.nozzles)
+
+    @property
+    def max_filaments(self) -> int:
+        """Total filament slots the printer can feed, including AMS units and external spool holders (A1 5, P2S 21, H2D/H2C 26)."""
+        return min(self.max_ams_filaments + self.external_spool_slots, MAX_PROJECT_FILAMENTS)
 
     @property
     def is_multi_nozzle(self) -> bool:
@@ -299,12 +310,22 @@ SLOT_TO_PAINT_CODE: Dict[int, str] = {slot: paint_code(slot) for slot in range(1
 
 
 def normalize_nozzle(value: Any) -> str:
-    """'0.6', 0.6, '0.60', '0.6mm' -> '0.6'."""
+    """'0.6', 0.6, '0.60', '0.6mm' -> '0.6'. Rejects non-finite, non-positive, and boolean values without lossy rounding."""
+    if isinstance(value, bool):
+        raise ValueError(f"Nozzle diameter {value!r} is not a number like 0.4")
     text = str(value).strip().lower().removesuffix("mm").strip()
+    if not text:
+        raise ValueError(f"Nozzle diameter {value!r} is not a number like 0.4")
     try:
-        return f"{float(text):.1f}"
-    except ValueError:
+        dec = Decimal(text)
+    except InvalidOperation:
         raise ValueError(f"Nozzle diameter {value!r} is not a number like 0.4") from None
+    if not dec.is_finite() or dec <= 0:
+        raise ValueError(f"Nozzle diameter {value!r} must be a positive finite number like 0.4")
+    norm = format(dec.normalize(), "f")
+    if "." not in norm:
+        norm += ".0"
+    return norm
 
 
 def nozzle_sizes(printer: PrinterProfile) -> List[str]:
@@ -399,16 +420,46 @@ def printer_from_model(model: Any) -> Optional[PrinterProfile]:
     return None
 
 
+def _raw_diameter_values(raw: Any) -> List[Any]:
+    if raw is None or raw == "":
+        return []
+    if isinstance(raw, list):
+        return list(raw)
+    return [raw]
+
+
+def validate_project_nozzles(proj: Mapping[str, Any]) -> Optional[str]:
+    """Validate and return the single nozzle diameter a project declares, or None if undeclared.
+
+    Checks every element of `nozzle_diameter` and `extruder_nozzle_diameter` so malformed or mixed
+    nozzle sizes (e.g. ['0.4', '0.8']) are rejected rather than silently reading only index 0.
+    """
+    found: List[str] = []
+    for key in ("nozzle_diameter", "extruder_nozzle_diameter"):
+        raw = proj.get(key)
+        if raw is None or raw == "" or raw == []:
+            continue
+        for item in _raw_diameter_values(raw):
+            if item in (None, ""):
+                raise ValueError(f"{key} contains an empty nozzle diameter entry: {raw!r}")
+            found.append(normalize_nozzle(item))
+    if found:
+        unique = sorted(set(found), key=float)
+        if len(unique) > 1:
+            raise ValueError(
+                f"Mixed nozzle diameters {unique} are not supported in one plate; all nozzles and hotends must use one size."
+            )
+        return unique[0]
+    match = re.search(r"(\d+(?:\.\d+)?) nozzle", str(proj.get("printer_settings_id") or ""))
+    if match:
+        return normalize_nozzle(match.group(1))
+    return None
+
+
 def project_nozzle(proj: Mapping[str, Any]) -> Optional[str]:
-    """Nozzle diameter a project_settings.config was built for ('0.6'), or None when it does not say."""
-    value = proj.get("nozzle_diameter")
-    if isinstance(value, list):
-        value = value[0] if value else None
-    if value in (None, ""):
-        match = re.search(r"(\d+(?:\.\d+)?) nozzle", str(proj.get("printer_settings_id") or ""))
-        value = match.group(1) if match else None
+    """Nozzle diameter a project_settings.config was built for ('0.6'), or None when undeclared or invalid."""
     try:
-        return normalize_nozzle(value) if value not in (None, "") else None
+        return validate_project_nozzles(proj)
     except ValueError:
         return None
 
@@ -538,6 +589,8 @@ def describe(printer: PrinterProfile) -> Dict[str, Any]:
         "presets": sorted(printer.presets),
         "default_presets": dict(printer.default_presets),
         "max_filaments": printer.max_filaments,
+        "max_ams_filaments": printer.max_ams_filaments,
+        "external_spool_slots": printer.external_spool_slots,
         "max_ams_units": {"ams_2_pro": printer.max_ams, "ams_ht": printer.max_ams_ht},
         "template_filaments": printer.template_filaments,
         "default_center": list(printer.default_center),

@@ -533,6 +533,15 @@ def prime_tower_side_mm(filaments: int, layer_height: float) -> float:
     return round(19.0 * math.sqrt(max(filaments, 1)) * (0.24 / lh) ** (1.0 / 3.0), 1)
 
 
+def _first_float(val: Any, default: float) -> float:
+    if isinstance(val, list) and val:
+        val = val[0]
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return default
+
+
 def _extract_prime_tower_bbox(
     proj: Mapping[str, Any], printer: Optional[bambu_printers.PrinterProfile] = None, filaments: int = 0
 ) -> Optional[Dict[str, float]]:
@@ -543,14 +552,6 @@ def _extract_prime_tower_bbox(
     tower_x, tower_y, tower_w = (printer or bambu_printers.PRINTERS["p2s"]).prime_tower_defaults
     if str(proj.get("enable_prime_tower", "1")).strip() != "1":
         return None
-
-    def _first_float(val: Any, default: float) -> float:
-        if isinstance(val, list) and val:
-            val = val[0]
-        try:
-            return float(val)
-        except (TypeError, ValueError):
-            return default
 
     tx = _first_float(proj.get("wipe_tower_x"), tower_x)
     ty = _first_float(proj.get("wipe_tower_y"), tower_y)
@@ -573,24 +574,55 @@ def _extract_prime_tower_bbox(
 
 
 def _fit_prime_tower(proj: Dict[str, Any], printer: bambu_printers.PrinterProfile, filaments: int) -> Optional[str]:
-    """Pull the prime tower back onto the plate when the tower for this many filaments would overhang it."""
+    """Keep the prime tower inside the printable area when it would overhang either edge of the plate."""
     box = _extract_prime_tower_bbox(proj, printer, filaments)
-    if box is None or box == _extract_prime_tower_bbox(proj, printer):
-        return None  # the tower does not grow past the footprint the template already plans for
+    if box is None:
+        return None
+    base_box = _extract_prime_tower_bbox(proj, printer)
     bed_x, bed_y, _ = printer.bed_mm
     margin = 2.0
-    shift_x = min(0.0, bed_x - margin - box["x_max"])
-    shift_y = min(0.0, bed_y - margin - box["y_max"])
-    if not shift_x and not shift_y:
+    overhangs_low = box["x_min"] < BED_MIN_XY or box["y_min"] < BED_MIN_XY
+    overhangs_high = box["x_max"] > bed_x - margin or box["y_max"] > bed_y - margin
+    if box == base_box and not overhangs_low and box["x_max"] <= bed_x + 1.0 and box["y_max"] <= bed_y + 1.0:
+        return None  # the tower does not grow past the template footprint and fits on the plate
+    if not overhangs_low and not overhangs_high:
         return None
-    def first(key: str) -> float:
-        value = proj.get(key)
-        return float(value[0] if isinstance(value, list) else value)
-    x, y = first("wipe_tower_x") + shift_x, first("wipe_tower_y") + shift_y
-    proj["wipe_tower_x"] = [f"{x:.3f}"] if isinstance(proj.get("wipe_tower_x"), list) else f"{x:.3f}"
-    proj["wipe_tower_y"] = [f"{y:.3f}"] if isinstance(proj.get("wipe_tower_y"), list) else f"{y:.3f}"
-    side = prime_tower_side_mm(filaments, float(proj.get("layer_height") or 0.2))
-    return f"prime tower for {filaments} filaments on one layer (~{side:g}mm) moved to X {x:.1f}, Y {y:.1f} to stay on the plate"
+
+    tower_x, tower_y, _ = printer.prime_tower_defaults
+    tx = _first_float(proj.get("wipe_tower_x"), tower_x)
+    ty = _first_float(proj.get("wipe_tower_y"), tower_y)
+    brim = _first_float(proj.get("prime_tower_brim_width"), AUTO_PRIME_TOWER_BRIM_MM)
+    if brim < 0.0:
+        brim = AUTO_PRIME_TOWER_BRIM_MM
+    x_plus = box["x_max"] - tx
+    y_plus = box["y_max"] - ty
+    footprint_w = brim + x_plus
+    footprint_h = brim + y_plus
+    if footprint_w > bed_x or footprint_h > bed_y:
+        raise ValueError(
+            f"Prime tower footprint ({footprint_w:.1f}x{footprint_h:.1f}mm) for {filaments} filaments on one layer "
+            f"exceeds the {printer.bed_label} plate."
+        )
+    min_tx = BED_MIN_XY + brim
+    max_tx = bed_x - margin - x_plus
+    if max_tx < min_tx:
+        max_tx = bed_x - x_plus
+    min_ty = BED_MIN_XY + brim
+    max_ty = bed_y - margin - y_plus
+    if max_ty < min_ty:
+        max_ty = bed_y - y_plus
+    new_x = min(max(tx, min_tx), max_tx)
+    new_y = min(max(ty, min_ty), max_ty)
+    if abs(new_x - tx) < 1e-6 and abs(new_y - ty) < 1e-6:
+        return None
+    proj["wipe_tower_x"] = (
+        [f"{new_x:.3f}"] if (proj.get("wipe_tower_x") is None or isinstance(proj.get("wipe_tower_x"), list)) else f"{new_x:.3f}"
+    )
+    proj["wipe_tower_y"] = (
+        [f"{new_y:.3f}"] if (proj.get("wipe_tower_y") is None or isinstance(proj.get("wipe_tower_y"), list)) else f"{new_y:.3f}"
+    )
+    side = prime_tower_side_mm(filaments, _first_float(proj.get("layer_height"), 0.2))
+    return f"prime tower for {filaments} filaments on one layer (~{side:g}mm) moved to X {new_x:.1f}, Y {new_y:.1f} to stay on the plate"
 
 
 def _hex_to_unit_rgb(hex_color: str) -> Tuple[float, float, float]:
@@ -656,13 +688,19 @@ def project_nozzle_volumes(proj: Mapping[str, Any], printer: bambu_printers.Prin
 def _sync_filament_colors_from_ams(
     proj: Dict[str, Any], ams_status: Mapping[str, Any], printer: bambu_printers.PrinterProfile
 ) -> List[int]:
-    """Copy live AMS spool colors into the project and rebuild its flush table to match. Returns synced slots."""
+    """Copy live AMS/external spool colors into the project and rebuild its flush table to match. Returns synced slots."""
     colors = list(proj.get("filament_colour") or [])
     synced: List[int] = []
     for slot in ams_status.get("ams_slots") or []:
         number = int(slot.get("slot") or 0)
         hex_color = str(slot.get("hex") or "")
-        if not 1 <= number <= len(colors) or not slot.get("present") or not re.fullmatch(r"#[0-9A-Fa-f]{6}", hex_color):
+        if (
+            not 1 <= number <= len(colors)
+            or not slot.get("present")
+            or slot.get("needs_manual_assignment")
+            or str(slot.get("slot_assignment_source") or "").lower() == "unassigned"
+            or not re.fullmatch(r"#[0-9A-Fa-f]{6}", hex_color)
+        ):
             continue
         colors[number - 1] = hex_color.upper()
         synced.append(number)
@@ -751,7 +789,11 @@ def audit_3mf(
                 )
             profile = detected or bambu_printers.PRINTERS[bambu_printers.DEFAULT_PRINTER_KEY]
         tag = profile.key.upper()
-        plate_nozzle = bambu_printers.project_nozzle(proj)
+        try:
+            plate_nozzle = bambu_printers.validate_project_nozzles(proj)
+        except ValueError as exc:
+            errors.append(str(exc))
+            plate_nozzle = None
         if plate_nozzle is not None and plate_nozzle != profile.nozzle_mm:
             errors.append(
                 f"Plate is set up for a {plate_nozzle} mm nozzle, which has no bundled {profile.name} profile "
@@ -803,21 +845,40 @@ def audit_3mf(
                 model_text = zf.read(fname).decode("utf-8", errors="ignore")
                 if 'paint_color="' in model_text:
                     has_paint_color = True
-                    if not profile.is_multi_nozzle:
-                        break
                     for code in set(PAINT_ATTR_RE.findall(model_text)):
                         if code in PAINT_CODE_TO_SLOT:
                             painted_slots.add(PAINT_CODE_TO_SLOT[code])
 
         is_multicolor = has_paint_color or len(extruders_used) > 1
 
-        # 3b. Multi-nozzle printers: every filament prints from one nozzle, and each nozzle misses part of the plate.
+        # 3b. Filament slot bounds + multi-nozzle mapping: every used slot must exist in the project palette.
         filaments_used = sorted({int(e) for e in extruders_used if str(e).isdigit()} | painted_slots)
+        proj_colors = proj.get("filament_colour") if isinstance(proj.get("filament_colour"), list) else []
+        if proj_colors:
+            out_of_palette = [s for s in filaments_used if s < 1 or s > len(proj_colors)]
+            if out_of_palette:
+                errors.append(
+                    f"Plate references filament slot(s) {out_of_palette} outside project filament_colour count ({len(proj_colors)})."
+                )
+            flush_matrix = proj.get("flush_volumes_matrix")
+            expected_matrix = len(profile.nozzles) * len(proj_colors) * len(proj_colors)
+            if isinstance(flush_matrix, list) and flush_matrix and len(flush_matrix) != expected_matrix:
+                errors.append(
+                    f"flush_volumes_matrix has {len(flush_matrix)} entries; expected {expected_matrix} "
+                    f"({len(profile.nozzles)} nozzle(s) x {len(proj_colors)}^2 filaments)."
+                )
+        over_printer_limit = [s for s in filaments_used if s > profile.max_filaments]
+        if over_printer_limit:
+            errors.append(
+                f"Plate uses filament slot(s) {over_printer_limit} past {profile.name} limit ({profile.max_filaments} slots)."
+            )
         filament_map_mode, filament_map = _read_plate_filament_map(ms_root, proj)
         nozzles_used: List[int] = []
         nozzles_pinned = False
         if profile.is_multi_nozzle:
             valid_extruders = {n.extruder for n in profile.nozzles}
+            by_extruder = {n.extruder: n for n in profile.nozzles}
+            proj_types = proj.get("filament_type") if isinstance(proj.get("filament_type"), list) else []
             if filament_map_mode == bambu_printers.FILAMENT_MAP_MODE_MANUAL:
                 nozzles_pinned = True
                 for slot in filaments_used:
@@ -829,7 +890,15 @@ def audit_3mf(
                         )
                         nozzles_pinned = False
                     else:
-                        nozzles_used.append(filament_map[slot - 1])
+                        ext_id = filament_map[slot - 1]
+                        nozzles_used.append(ext_id)
+                        if proj_types:
+                            ftype = _project_filament_type(proj, slot)
+                            nozzle_obj = by_extruder.get(ext_id)
+                            if nozzle_obj is not None and bambu_printers.unprintable_on(nozzle_obj, ftype):
+                                errors.append(
+                                    f"{profile.name} cannot print filament {slot} ({ftype.upper()}) on the {nozzle_obj.label} nozzle."
+                                )
                 nozzles_used = sorted(set(nozzles_used))
             elif is_multicolor:
                 warnings.append(
@@ -928,13 +997,30 @@ def audit_3mf(
         grown_tower = _extract_prime_tower_bbox(proj, profile, tower_filaments) if tower_filaments > 1 else None
         if grown_tower == prime_tower_bbox:
             grown_tower = None
+        # Official H2D/H2C templates park wipe_tower_y at 249.128, which lands at 320.13 under the 3mm auto-brim
+        # estimate; allow a 1mm upper-edge brim tolerance while always blocking negative coordinates or real overhang.
+        if prime_tower_bbox is not None and (
+            prime_tower_bbox["x_min"] < BED_MIN_XY
+            or prime_tower_bbox["y_min"] < BED_MIN_XY
+            or prime_tower_bbox["x_max"] > bed_x + 1.0
+            or prime_tower_bbox["y_max"] > bed_y + 1.0
+        ):
+            errors.append(
+                f"Prime tower (+brim) X=[{prime_tower_bbox['x_min']}..{prime_tower_bbox['x_max']}], "
+                f"Y=[{prime_tower_bbox['y_min']}..{prime_tower_bbox['y_max']}] extends outside the {profile.bed_label} plate."
+            )
         if grown_tower is not None:
             side = prime_tower_side_mm(tower_filaments, layer_h_val)
-            if grown_tower["x_max"] > bed_x or grown_tower["y_max"] > bed_y:
+            if (
+                grown_tower["x_min"] < BED_MIN_XY
+                or grown_tower["y_min"] < BED_MIN_XY
+                or grown_tower["x_max"] > bed_x
+                or grown_tower["y_max"] > bed_y
+            ):
                 warnings.append(
                     f"Prime tower for {tower_filaments} filaments on one layer (~{side:g}mm) may run off the "
-                    f"{profile.bed_label} plate (X up to {grown_tower['x_max']}, Y up to {grown_tower['y_max']}); "
-                    "repack (pack moves it) or set wipe_tower_x/y."
+                    f"{profile.bed_label} plate (X=[{grown_tower['x_min']}..{grown_tower['x_max']}], "
+                    f"Y=[{grown_tower['y_min']}..{grown_tower['y_max']}]); repack (pack moves it) or set wipe_tower_x/y."
                 )
         for zone, report in ((prime_tower_bbox, errors), (grown_tower, warnings)):
             if zone is None:
@@ -975,21 +1061,35 @@ def audit_3mf(
     }
 
 
-def grow_filaments(proj: Dict[str, Any], printer: bambu_printers.PrinterProfile, target: int) -> List[int]:
+def _slot_limit_breakdown(printer: bambu_printers.PrinterProfile) -> str:
+    if printer.key == "a1" and printer.max_ams_ht == 0:
+        return f"{printer.max_ams} AMS lite x 4 + {printer.external_spool_slots} external = {printer.max_filaments} slots"
+    return (
+        f"{printer.max_ams} AMS 2 Pro x 4 + {printer.max_ams_ht} AMS HT + "
+        f"{printer.external_spool_slots} external = {printer.max_filaments} slots"
+    )
+
+
+def grow_filaments(
+    proj: Dict[str, Any],
+    printer: bambu_printers.PrinterProfile,
+    target: int,
+    *,
+    rebuild_flush_matrix: bool = True,
+) -> List[int]:
     """Extend a project to `target` filaments (new slots copy filament 1's settings). Returns the slots added.
 
-    Templates ship with one or two AMS units' worth of filaments; a setup with more AMS 2 Pro or AMS HT units
-    gets exactly as many filament rows as the plate uses, up to the printer's AMS slot count.
+    Templates ship with one or two AMS units' worth of filaments; setups with more AMS units or external spools
+    get as many filament rows as the plate uses, up to the printer's total slot count.
     """
+    if target > printer.max_filaments:
+        raise ValueError(
+            f"Filament slot {target} is past what {printer.name} can feed: {_slot_limit_breakdown(printer)}."
+        )
     colors = list(proj.get("filament_colour") or [])
     current = len(colors)
     if target <= current:
         return []
-    if target > printer.max_filaments:
-        raise ValueError(
-            f"Filament slot {target} is past what {printer.name} can feed: {printer.max_ams} AMS 2 Pro x 4 + "
-            f"{printer.max_ams_ht} AMS HT = {printer.max_filaments} slots."
-        )
     if current == 0:
         raise ValueError("Template has no filament_colour list to grow from")
     extra = target - current
@@ -1019,7 +1119,8 @@ def grow_filaments(proj: Dict[str, Any], printer: bambu_printers.PrinterProfile,
         counts.append(f"{key}:{','.join(parts + parts[:1] * extra)}" if parts else entry)
     if counts:
         proj["filament_dev_value_count"] = counts
-    proj["flush_volumes_matrix"] = build_flush_matrix(proj["filament_colour"], project_nozzle_volumes(proj, printer))
+    if rebuild_flush_matrix:
+        proj["flush_volumes_matrix"] = build_flush_matrix(proj["filament_colour"], project_nozzle_volumes(proj, printer))
     return list(range(current + 1, target + 1))
 
 
@@ -1077,7 +1178,7 @@ def _apply_hotend_rack(proj: Dict[str, Any], profile: bambu_printers.PrinterProf
     count = len(rack_flows)
     if not 1 <= count <= rack.hotend_slots:
         raise ValueError(f"{profile.name} {rack.label} nozzle holds 1-{rack.hotend_slots} hotends, not {count}.")
-    diameter = str((proj.get("nozzle_diameter") or ["0.4"])[0])
+    diameter = bambu_printers.validate_project_nozzles(proj) or profile.nozzle_mm
     template_flows = list(proj.get("extruder_nozzle_volume_type") or ["Standard"] * len(profile.nozzles))
     flows_by_nozzle: List[List[str]] = []
     for i, n in enumerate(profile.nozzles):
@@ -1097,28 +1198,77 @@ def _apply_hotend_rack(proj: Dict[str, Any], profile: bambu_printers.PrinterProf
     return report
 
 
+def _project_filament_type(proj: Mapping[str, Any], slot: int) -> str:
+    """Return the project's declared filament_type for 1-based `slot`, handling multi-variant templates."""
+    types = proj.get("filament_type")
+    if not isinstance(types, list) or not types:
+        return ""
+    if len(types) == 1:
+        return str(types[0] or "").strip()
+    colors = proj.get("filament_colour")
+    count = len(colors) if isinstance(colors, list) and colors else len(types)
+    if count > 0 and len(types) % count == 0:
+        block = len(types) // count
+        idx = (slot - 1) * block
+        if 0 <= idx < len(types):
+            return str(types[idx] or "").strip()
+    if 1 <= slot <= len(types):
+        return str(types[slot - 1] or "").strip()
+    return ""
+
+
+def _base_material_token(raw: Any) -> str:
+    text = str(raw or "").strip().upper()
+    if not text:
+        return ""
+    return re.split(r"[\s-]+", text, maxsplit=1)[0]
+
+
 def _check_nozzle_materials(
     profile: bambu_printers.PrinterProfile,
     nozzle_map: Mapping[int, int],
     filaments_used: Sequence[int],
     ams_status: Optional[Mapping[str, Any]],
     material: str,
-) -> None:
-    """Refuse filament types Bambu Studio will not slice on the nozzle they are pinned to (e.g. TPU on the H2C left)."""
+    proj: Optional[Mapping[str, Any]] = None,
+) -> List[str]:
+    """Refuse filament types Bambu Studio will not slice on the nozzle they are pinned to (e.g. TPU on the H2C left).
+
+    Checks both live AMS status / --material and the final project filament_type per slot, and returns advisory
+    notes when live material differs from the bundled template's filament_type.
+    """
     by_extruder = {n.extruder: n for n in profile.nozzles}
     loaded = {
         int(s["slot"]): str(s.get("type") or "")
         for s in (ams_status or {}).get("ams_slots") or []
         if s.get("slot") is not None
     }
-    problems = []
+    problems: List[str] = []
+    notes: List[str] = []
     for slot in sorted(filaments_used):
         nozzle = by_extruder.get(nozzle_map.get(slot, 0))
         if nozzle is None:
             continue
-        kind = loaded.get(slot) or material
-        if bambu_printers.unprintable_on(nozzle, kind):
-            problems.append(f"filament {slot} ({kind.upper()}) on the {nozzle.label} nozzle")
+        live_kind = loaded.get(slot) or material
+        proj_kind = _project_filament_type(proj, slot) if proj is not None else ""
+        candidates = []
+        for kind in (live_kind, proj_kind):
+            if kind and kind.upper() not in {c.upper() for c in candidates}:
+                candidates.append(kind)
+        for kind in candidates:
+            if bambu_printers.unprintable_on(nozzle, kind):
+                problems.append(f"filament {slot} ({kind.upper()}) on the {nozzle.label} nozzle")
+                break
+        if (
+            proj is not None
+            and proj_kind
+            and live_kind
+            and _base_material_token(live_kind) != _base_material_token(proj_kind)
+        ):
+            notes.append(
+                f"filament {slot} is {live_kind.upper()} while the packed project uses {proj_kind.upper()} template "
+                "settings (supply a matching --template-3mf/--template-json or select the matching filament preset in Bambu Studio)"
+            )
     if problems:
         allowed = "; ".join(
             f"{n.label} cannot print {', '.join(n.unprintable_materials)}" for n in profile.nozzles if n.unprintable_materials
@@ -1127,6 +1277,7 @@ def _check_nozzle_materials(
             f"{profile.name} cannot print " + ", ".join(problems) + f" ({allowed}). "
             "Load the spool on an AMS that feeds the other nozzle, or pin that filament to it."
         )
+    return notes
 
 
 def _load_project_settings(
@@ -1155,22 +1306,58 @@ def _resolve_pack_printer(
 ) -> Tuple[bambu_printers.PrinterProfile, Dict[str, Any]]:
     """Choose the printer (flag > manifest > custom template > $PANDA_PRINTER > P2S) and load its template.
 
-    The nozzle size follows the same order (--nozzle > manifest "nozzle" > $PANDA_NOZZLE > 0.4 mm).
+    The nozzle size follows the same order (--nozzle > manifest "nozzle" > custom template > $PANDA_NOZZLE > 0.4 mm).
     """
-    requested = explicit or manifest.get("printer")
+    requested = explicit if (explicit is not None and str(explicit).strip()) else manifest.get("printer")
+    requested_nozzle = nozzle if (nozzle not in (None, "") and str(nozzle).strip()) else manifest.get("nozzle")
+    if requested_nozzle in (None, "") or not str(requested_nozzle).strip():
+        requested_nozzle = None
     custom_template = template_3mf is not None or template_json is not None
-    if requested or not custom_template:
-        profile = bambu_printers.resolve_printer(explicit, manifest.get("printer"), nozzle or manifest.get("nozzle"))
-        proj = _load_project_settings(template_3mf, template_json, profile)
-        template_printer = bambu_printers.printer_from_project(proj)
-        if custom_template and template_printer is not None and template_printer.key != profile.key:
-            raise ValueError(
-                f"Template is a {template_printer.name} project but the plate targets {profile.name}; "
-                f"pass a {profile.name} template or --printer {template_printer.key}."
-            )
+    if not custom_template:
+        profile = bambu_printers.resolve_printer(explicit, manifest.get("printer"), requested_nozzle)
+        proj = _load_project_settings(None, None, profile)
+        bambu_printers.validate_project_nozzles(proj)
         return profile, proj
+
     proj = _load_project_settings(template_3mf, template_json)
-    return bambu_printers.printer_from_project(proj) or bambu_printers.resolve_printer(), proj
+    template_nozzle = bambu_printers.validate_project_nozzles(proj)
+    raw_model = str(proj.get("printer_model") or "").strip()
+    template_printer = bambu_printers.printer_from_project(proj)
+    if requested:
+        base = bambu_printers.get_printer(str(requested))
+        if template_printer is not None and template_printer.key != base.key:
+            raise ValueError(
+                f"Template is a {template_printer.name} project but the plate targets {base.name}; "
+                f"pass a {base.name} template or --printer {template_printer.key}."
+            )
+        if template_printer is None and raw_model:
+            raise ValueError(
+                f"Template declares unsupported printer_model={raw_model!r} while the plate targets {base.name}."
+            )
+    else:
+        if template_printer is not None:
+            base = bambu_printers.PRINTERS[template_printer.key]
+        elif raw_model:
+            raise ValueError(
+                f"Template declares unsupported printer_model={raw_model!r} ({sorted(bambu_printers.PRINTERS)})."
+            )
+        else:
+            env_printer = os.environ.get(bambu_printers.PRINTER_ENV_VAR)
+            base = bambu_printers.get_printer(env_printer) if (env_printer and env_printer.strip()) else bambu_printers.PRINTERS[bambu_printers.DEFAULT_PRINTER_KEY]
+
+    if requested_nozzle is not None:
+        profile = bambu_printers.with_nozzle(base, requested_nozzle)
+        if template_nozzle is not None and template_nozzle != profile.nozzle_mm:
+            raise ValueError(
+                f"Template is set up for a {template_nozzle} mm nozzle but the plate targets {profile.nozzle_mm} mm; "
+                f"pass a {profile.nozzle_mm} mm template or --nozzle {template_nozzle}."
+            )
+    elif template_nozzle is not None:
+        profile = bambu_printers.with_nozzle(base, template_nozzle)
+    else:
+        env_nozzle = os.environ.get(bambu_printers.NOZZLE_ENV_VAR)
+        profile = bambu_printers.with_nozzle(base, env_nozzle) if (env_nozzle and env_nozzle.strip()) else base
+    return profile, proj
 
 
 def _ams_counts_from_status(status: Mapping[str, Any], printer: bambu_printers.PrinterProfile) -> Optional[List[str]]:
@@ -1231,7 +1418,7 @@ def pack_from_manifest(
     printer: Optional[str] = None,
     filament_nozzles: Any = None,
     ams_status: Optional[Mapping[str, Any]] = None,
-    hotends: Optional[int] = None,
+    hotends: Any = None,
     nozzle: Any = None,
 ) -> Dict[str, Any]:
     """Build a complete Bambu Studio .3mf archive from a JSON plate manifest."""
@@ -1313,8 +1500,17 @@ def pack_from_manifest(
         )
 
     explicit_overrides = dict(manifest.get("project_overrides") or {})
+    deferred_override_keys = {"filament_colour", "flush_volumes_matrix"}
     for key, val in explicit_overrides.items():
+        if key in deferred_override_keys:
+            continue
         proj[key] = val if isinstance(val, (list, dict)) else str(val)
+    post_override_nozzle = bambu_printers.validate_project_nozzles(proj)
+    if post_override_nozzle is not None and post_override_nozzle != profile.nozzle_mm:
+        raise ValueError(
+            f"project_overrides sets nozzle diameter {post_override_nozzle} mm, which does not match "
+            f"target {profile.label}; pass --nozzle {post_override_nozzle} or remove the override."
+        )
     _check_layer_height(proj, profile)
 
     objects_spec = manifest.get("objects") or []
@@ -1459,15 +1655,37 @@ def pack_from_manifest(
             f'    </model_instance>'
         )
 
-    # More AMS units than the template has filaments for: grow it to the highest slot the plate uses.
+    # More AMS units / external spools than the template has filaments for: grow using original template dimensions first.
     bad = sorted(f for f in filaments_used if f < 1)
     if bad:
         raise ValueError(f"Plate uses invalid filament slot(s) {bad}; slots start at 1.")
+    explicit_colors = explicit_overrides.get("filament_colour")
+    explicit_matrix = explicit_overrides.get("flush_volumes_matrix")
     wanted = max(filaments_used, default=0)
-    grown = grow_filaments(proj, profile, wanted)
+    if isinstance(explicit_colors, list):
+        wanted = max(wanted, len(explicit_colors))
+    grown = grow_filaments(proj, profile, wanted, rebuild_flush_matrix=(explicit_matrix is None))
     if grown:
         mode_notes.append(f"template grown to {wanted} filaments for slots {grown[0]}-{grown[-1]}")
     filament_count = len(proj.get("filament_colour") or []) or profile.template_filaments
+    if explicit_colors is not None:
+        if not isinstance(explicit_colors, list) or len(explicit_colors) != filament_count:
+            raise ValueError(
+                f"project_overrides['filament_colour'] must be a list of {filament_count} colors "
+                f"(got {len(explicit_colors) if isinstance(explicit_colors, list) else type(explicit_colors).__name__})."
+            )
+        proj["filament_colour"] = list(explicit_colors)
+        if explicit_matrix is None:
+            proj["flush_volumes_matrix"] = build_flush_matrix(proj["filament_colour"], project_nozzle_volumes(proj, profile))
+    if explicit_matrix is not None:
+        expected_matrix_len = len(profile.nozzles) * filament_count * filament_count
+        if not isinstance(explicit_matrix, list) or len(explicit_matrix) != expected_matrix_len:
+            raise ValueError(
+                f"project_overrides['flush_volumes_matrix'] has "
+                f"{len(explicit_matrix) if isinstance(explicit_matrix, list) else type(explicit_matrix).__name__} entries; "
+                f"expected {expected_matrix_len} ({len(profile.nozzles)} nozzle(s) x {filament_count}^2 filaments)."
+            )
+        proj["flush_volumes_matrix"] = list(explicit_matrix)
 
     # Multi-nozzle printers: pin each filament to the nozzle its spool feeds, or leave it to Bambu Studio.
     filament_map_mode = bambu_printers.FILAMENT_MAP_MODE_AUTO
@@ -1483,7 +1701,10 @@ def pack_from_manifest(
                     f"No nozzle known for filament slot(s) {missing} (from {nozzle_source}). "
                     "Load those AMS slots or list every used slot in --filament-nozzles, e.g. '1:right,2:right,5:left'."
                 )
-            _check_nozzle_materials(profile, nozzle_map, filaments_used, ams_status, resolved_material)
+            material_notes = _check_nozzle_materials(
+                profile, nozzle_map, filaments_used, ams_status, resolved_material, proj=proj
+            )
+            mode_notes.extend(material_notes)
             spare = nozzle_map[min(filaments_used)]
             filament_map = [nozzle_map.get(slot, spare) for slot in range(1, filament_count + 1)]
             filament_map_mode = bambu_printers.FILAMENT_MAP_MODE_MANUAL
@@ -1503,13 +1724,13 @@ def pack_from_manifest(
         ams_counts = _ams_counts_from_status(ams_status, profile) if ams_status is not None else None
         if ams_counts:
             proj["extruder_ams_count"] = ams_counts
-        # Slice with the colors that are actually loaded: previews stay honest and purge volumes fit the real swaps.
-        if ams_status is not None and not {"filament_colour", "flush_volumes_matrix"} & set(explicit_overrides):
-            colors_synced = _sync_filament_colors_from_ams(proj, ams_status, profile)
-            if colors_synced:
-                mode_notes.append(
-                    "filament colors and flush volumes set from live AMS slots " + ", ".join(str(c) for c in colors_synced)
-                )
+    # Sync live spool colors and flush matrix on all printers (single- and multi-nozzle) unless overridden.
+    if ams_status is not None and not {"filament_colour", "flush_volumes_matrix"} & set(explicit_overrides):
+        colors_synced = _sync_filament_colors_from_ams(proj, ams_status, profile)
+        if colors_synced:
+            mode_notes.append(
+                "filament colors and flush volumes set from live AMS slots " + ", ".join(str(c) for c in colors_synced)
+            )
     hotend_report = _apply_hotend_rack(proj, profile, hotends if hotends is not None else manifest.get("hotends"))
     if hotend_report:
         mode_notes.append(
@@ -1699,9 +1920,14 @@ def main(argv: Optional[List[str]] = None) -> int:
         "them need almost no purge. Default 1 (every swap purges, as on an H2D).",
     )
     p_pack.add_argument("--filament-nozzles", default=None, help="Dual-nozzle printers: nozzle per filament slot, e.g. 'R,R,L,L' or '1:right,5:left'.")
-    p_pack.add_argument("--ams-status", default=None, help="Dual-nozzle printers: saved `bambu_preflight.py status` JSON; pins each filament to the nozzle its AMS feeds and uses the loaded spool colors.")
+    p_pack.add_argument("--ams-status", default=None, help="Saved `bambu_preflight.py status` JSON; syncs loaded spool colors and flush volumes on all printers, and pins each filament to its nozzle on dual-nozzle printers.")
     p_pack.add_argument("--mode", choices=("art", "functional", "hueforge"), default=None, help="Preset optimization mode (default art or manifest mode).")
-    p_pack.add_argument("--material", choices=("pla", "petg", "abs", "asa", "pc", "pp"), default=None, help="Filament material for warp-risk auto-brim scaling.")
+    p_pack.add_argument(
+        "--material",
+        choices=("pla", "petg", "abs", "asa", "pc", "pp", "tpu", "tpu-ams", "pps-cf", "ppa-cf"),
+        default=None,
+        help="Filament material for warp-risk auto-brim scaling and nozzle compatibility checks.",
+    )
     p_pack.add_argument("--no-auto-brim", action="store_true", help="Disable automatic 5mm outer brim on warp_risk/stability findings.")
     p_pack.add_argument("--pause-z", action="append", type=float, default=[], help="Insert Bambu M400 U1 pause at Z height in mm (repeatable, for embedded magnets/nuts).")
 
