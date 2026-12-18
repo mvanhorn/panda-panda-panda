@@ -2137,7 +2137,7 @@ def inspect_cad(
     out_png: Optional[Path] = None,
     receipt_path: Optional[Path] = None,
     material: str = "pla",
-    nozzle_mm: float = DEFAULT_NOZZLE_MM,
+    nozzle_mm: Optional[float] = None,
     min_wall_mm: Optional[float] = None,
     overhang_limit_deg: float = DEFAULT_OVERHANG_LIMIT_DEG,
     bed_mm: Optional[Tuple[float, float, float]] = None,
@@ -2163,6 +2163,9 @@ def inspect_cad(
 
     hw_max_height_mm, hw_specs = _resolve_hardware_height_cap(hardware)
 
+    # Nozzle: explicit, then the size a packed .3mf was set up for, then 0.4 mm. The default min wall is 2.5x it.
+    if nozzle_mm is None:
+        nozzle_mm = float(printer_profile.nozzle_mm) if input_path.suffix.lower() == ".3mf" else DEFAULT_NOZZLE_MM
     resolved_min_wall = float(min_wall_mm) if min_wall_mm is not None else round(2.5 * float(nozzle_mm), 3)
     parsed_cut = _parse_cut_spec(cut)
     accepted_map: Dict[str, int] = dict(accepted or {})
@@ -3436,7 +3439,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_ins.add_argument("--min-character-height", type=float, default=DEFAULT_MIN_CHARACTER_HEIGHT_MM, help="Minimum height in mm for detailed-character profile (default 70.0).")
     p_ins.add_argument("--z-tolerance", type=float, default=DEFAULT_Z_CONTACT_TOLERANCE_MM, help="Maximum allowed z_min above 0mm before flagging floating geometry (default 0.25).")
     p_ins.add_argument("--material", choices=tuple(MATERIAL_SHRINK_FACTOR.keys()), default="pla", help="Filament material for warp-risk scaling (default pla).")
-    p_ins.add_argument("--nozzle", type=float, default=DEFAULT_NOZZLE_MM, help="Nozzle diameter in mm; derives default min_wall = 2.5x nozzle (default 0.4).")
+    p_ins.add_argument("--nozzle", type=float, default=None, help="Nozzle diameter in mm; derives default min_wall = 2.5x nozzle (default: the packed .3mf's nozzle, else 0.4).")
     p_ins.add_argument("--min-wall", type=float, default=None, help="Explicit minimum wall thickness in mm (overrides 2.5x nozzle).")
     p_ins.add_argument("--overhang-limit", type=float, default=DEFAULT_OVERHANG_LIMIT_DEG, help="Max unsupported overhang angle from vertical in degrees (default 45.0).")
     p_ins.add_argument("--printer", choices=sorted(bambu_printers.PRINTERS), default=None, help="Printer whose build volume applies (default: read from the .3mf, then $PANDA_PRINTER, then p2s).")
