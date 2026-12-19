@@ -9,6 +9,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import sys
 import tempfile
 import uuid
@@ -28,6 +29,8 @@ import bambu_printers  # noqa: E402
 
 
 VALID_OUTCOMES = ("started", "success", "failed", "canceled", "skipped_objects")
+_PAINT_ATTR_RE = re.compile(r'paint_color="([^"]+)"')
+_PAINT_CODE_TO_SLOT = {code: slot for slot, code in bambu_printers.SLOT_TO_PAINT_CODE.items()}
 
 
 class LogError(ValueError):
@@ -188,20 +191,40 @@ def _extract_3mf_summary(path: Path, plate_index: Optional[int] = None) -> Dict[
                         if ftype:
                             used_materials.append(ftype)
             if not has_plate_filament_telemetry and "Metadata/model_settings.config" in names and proj_ftypes:
-                # Unsliced .3mf (or slice_info without <filament> tags): restrict to extruders referenced in model_settings.
+                # Unsliced .3mf (or slice_info without <filament> tags): collect both model_settings extruders
+                # and any filament slots referenced by paint_color attributes in .model XMLs.
                 try:
                     mroot = ET.fromstring(zf.read("Metadata/model_settings.config").decode("utf-8"))
-                    used_ex: List[int] = []
+                    used_slots: List[int] = []
                     for meta in mroot.iter("metadata"):
                         if meta.attrib.get("key") == "extruder":
                             val = str(meta.attrib.get("value") or "").strip()
                             if val.isdigit():
-                                used_ex.append(int(val))
-                    if used_ex:
+                                used_slots.append(int(val))
+                    unmapped_paint = False
+                    for member in names:
+                        if not member.endswith(".model"):
+                            continue
+                        with zf.open(member, "r") as mfh:
+                            for raw_line in mfh:
+                                if b'paint_color="' not in raw_line:
+                                    continue
+                                line_txt = raw_line.decode("utf-8", errors="ignore")
+                                for code in _PAINT_ATTR_RE.findall(line_txt):
+                                    slot = _PAINT_CODE_TO_SLOT.get(code)
+                                    if slot is not None:
+                                        used_slots.append(slot)
+                                    elif code.strip():
+                                        unmapped_paint = True
+                    if unmapped_paint:
+                        # Complex subdivided brush paint_color token: do not drop painted slots.
+                        used_materials.extend(m for m in proj_ftypes if m)
                         has_plate_filament_telemetry = True
-                    for ex_id in sorted(set(used_ex)):
-                        if 1 <= ex_id <= len(proj_ftypes) and proj_ftypes[ex_id - 1]:
-                            used_materials.append(proj_ftypes[ex_id - 1])
+                    elif used_slots:
+                        has_plate_filament_telemetry = True
+                        for slot_id in sorted(set(used_slots)):
+                            if 1 <= slot_id <= len(proj_ftypes) and proj_ftypes[slot_id - 1]:
+                                used_materials.append(proj_ftypes[slot_id - 1])
                 except ET.ParseError:
                     pass
 

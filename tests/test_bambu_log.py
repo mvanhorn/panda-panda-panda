@@ -205,7 +205,33 @@ def test_greptile_pr22_nozzle_preservation_used_materials_and_hash_only_verdicts
     rec = bambu_log.record_entry(log_file, from_3mf=arch)
     assert rec["entry"]["materials"] == ["PLA"]
 
-    # 3. Path-only verdict without content SHA-256 hash must be rejected
+    # 3. Unsliced .3mf with extruder=1 (PLA) and paint_color="8" (slot 2 = PETG) must include both PLA and PETG
+    painted_arch = tmp_path / "painted_unsliced.3mf"
+    with zipfile.ZipFile(painted_arch, "w") as zf:
+        zf.writestr(
+            "Metadata/project_settings.config",
+            json.dumps(
+                {
+                    "printer_model": "Bambu Lab P1S",
+                    "nozzle_diameter": ["0.4"],
+                    "filament_type": ["PLA", "PETG", "ABS"],
+                }
+            ),
+        )
+        zf.writestr(
+            "Metadata/model_settings.config",
+            '<config><object id="1"><metadata key="extruder" value="1"/></object></config>',
+        )
+        zf.writestr(
+            "3D/Objects/object_1.model",
+            '<model><resources><object id="1"><mesh><triangles>'
+            '<triangle v1="0" v2="1" v3="2" paint_color="8"/>'
+            '</triangles></mesh></object></resources></model>',
+        )
+    rec_painted = bambu_log.record_entry(log_file, from_3mf=painted_arch)
+    assert rec_painted["entry"]["materials"] == ["PETG", "PLA"]
+
+    # 4. Path-only verdict without content SHA-256 hash must be rejected
     path_only_verdict = tmp_path / "path_only.json"
     path_only_verdict.write_text(
         json.dumps({"verdict": "PROCEED", "exported_3mf_path": str(arch.resolve())}),
