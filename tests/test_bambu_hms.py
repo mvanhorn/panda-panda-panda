@@ -267,3 +267,74 @@ def test_hms_strict_hex_parsing_and_waste_retractions_and_cost_alignment(tmp_pat
     # Slot 1 has cost 0 -> slot 1 is unpriced, so total cost must be unavailable rather than shifting slot 2's $30 onto slot 1
     assert wc["cost_available"] is False and wc["estimated_filament_cost_usd"] is None
 
+
+def test_greptile_pr22_normalized_fatal_alerts_cli_and_reconciled_cost(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    # 1. Normalized status from bambu_preflight preserves fatal HMS alerts in inspect-status and decode --status
+    raw = {
+        "state": "PAUSE",
+        "print_error": 0,
+        "hms": [{"attr": 0x03000100, "code": 0x00010001}],
+        "printer": {"model": "P2S"},
+        "ams": [],
+    }
+    norm = bambu_preflight.normalize_printer_status(raw)
+    assert norm["hms_alerts"] and norm["hms_alerts"][0]["severity"] == "fatal"
+    status_file = tmp_path / "status.json"
+    status_file.write_text(json.dumps(norm), encoding="utf-8")
+
+    # Direct decode_status_errors and both CLI forms must keep the fatal alert
+    decoded_norm = bambu_hms.decode_status_errors(norm)
+    assert decoded_norm["hms_telemetry_present"] is True
+    assert decoded_norm["has_fatal"] is True
+    assert len(decoded_norm["hms_alerts"]) == 1
+
+    assert bambu_hms.main(["inspect-status", "--status-file", str(status_file)]) == 0
+    out_ins = json.loads(capsys.readouterr().out)
+    assert out_ins["has_fatal"] is True and len(out_ins["hms_alerts"]) == 1
+
+    assert bambu_hms.main(["decode", "--status", str(status_file)]) == 0
+    out_dec = json.loads(capsys.readouterr().out)
+    assert out_dec["has_fatal"] is True and len(out_dec["hms_alerts"]) == 1
+
+    # 2. drying-plan --printer works and distinguishes enclosed vs open-frame printers
+    assert bambu_hms.main(["drying-plan", "--material", "petg", "--ams-type", "ams", "--printer", "a1_mini"]) == 0
+    dry_open = json.loads(capsys.readouterr().out)
+    assert dry_open["printer"] == "a1_mini"
+    assert dry_open["enclosed_bed_drying_supported"] is False
+
+    assert bambu_hms.main(["drying-plan", "--material", "petg", "--ams-type", "ams_2_pro", "--printer", "p2s"]) == 0
+    dry_p2s = json.loads(capsys.readouterr().out)
+    assert dry_p2s["printer"] == "p2s"
+    assert dry_p2s["enclosed_bed_drying_supported"] is True
+
+    # 3. _extract_waste_and_cost uses reconciled slot grams rather than wrong raw slice_info grams,
+    #    and marks cost unavailable when reconciliation cannot be trusted.
+    arch = tmp_path / "reconciled.gcode.3mf"
+    slice_info = (
+        '<config><plate>'
+        '<metadata key="index" value="1"/>'
+        '<metadata key="weight" value="100.0"/>'
+        '<filament id="1" type="PLA" used_g="90.0"/>'
+        '<filament id="3" type="PLA" used_g="10.0"/>'
+        '</plate></config>'
+    )
+    gcode = "\n".join(["; filament_density: 1.24,1.24,1.24", "; filament_diameter: 1.75,1.75,1.75", "M83", "G1 X10 Y10 E500.0"])
+    with zipfile.ZipFile(arch, "w") as zf:
+        zf.writestr("Metadata/slice_info.config", slice_info)
+        zf.writestr("Metadata/plate_1.gcode", gcode)
+        zf.writestr("Metadata/project_settings.config", json.dumps({"filament_cost": ["20.0", "20.0", "50.0"]}))
+
+    # Reconciled grams put 20g in slot 1 ($20/kg = $0.40) and 80g in slot 3 ($50/kg = $4.00) -> $4.40 (not raw $2.30)
+    wc_rec = bambu_slice_gate._extract_waste_and_cost(
+        arch, plate_index=1, total_weight_g=100.0, reconciled_slot_grams={1: 20.0, 3: 80.0}, reconciled_trusted=True
+    )
+    assert wc_rec["cost_available"] is True
+    assert wc_rec["cost_source"] == "reconciled_profile"
+    assert wc_rec["estimated_filament_cost_usd"] == pytest.approx(4.40, abs=0.01)
+
+    wc_untrusted = bambu_slice_gate._extract_waste_and_cost(
+        arch, plate_index=1, total_weight_g=100.0, reconciled_slot_grams={1: 90.0, 3: 10.0}, reconciled_trusted=False
+    )
+    assert wc_untrusted["cost_available"] is False and wc_untrusted["estimated_filament_cost_usd"] is None
+
+

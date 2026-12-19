@@ -133,8 +133,10 @@ def _extract_waste_and_cost(
     exported_3mf: Path,
     plate_index: int = 1,
     total_weight_g: Optional[float] = None,
+    reconciled_slot_grams: Optional[Mapping[int, float]] = None,
+    reconciled_trusted: bool = True,
 ) -> Dict[str, Any]:
-    """Measure model vs flush/prime-tower waste grams from plate_<N>.gcode and estimate filament cost."""
+    """Stream plate_<N>.gcode line-by-line for model vs flush/prime-tower waste grams and estimate filament cost."""
     unavailable: Dict[str, Any] = {
         "waste_available": False,
         "cost_available": False,
@@ -149,6 +151,21 @@ def _extract_waste_and_cost(
     }
     if not exported_3mf.is_file():
         return unavailable
+
+    # Stream G-code extrusion per tool directly from the zip stream (no full-file buffering).
+    densities: List[float] = []
+    diameters: List[float] = []
+    relative_ext = False
+    abs_e = 0.0
+    in_flush = False
+    in_tower = False
+    active_tool = 0
+    flush_mm_by_tool: Dict[int, float] = {}
+    tower_mm_by_tool: Dict[int, float] = {}
+    total_mm_by_tool: Dict[int, float] = {}
+    has_ext_moves = False
+    est_cost: Optional[float] = None
+    cost_source = "unavailable"
 
     try:
         with zipfile.ZipFile(exported_3mf, "r") as zf:
@@ -168,7 +185,17 @@ def _extract_waste_and_cost(
                     pass
 
             slot_grams: Dict[int, float] = {}
-            if "Metadata/slice_info.config" in names:
+            if reconciled_slot_grams is not None:
+                if reconciled_trusted:
+                    for fid, ug in reconciled_slot_grams.items():
+                        try:
+                            f_id = int(fid)
+                            g_val = float(ug)
+                            if f_id > 0 and math.isfinite(g_val) and g_val > 0.0:
+                                slot_grams[f_id] = g_val
+                        except (TypeError, ValueError):
+                            pass
+            elif "Metadata/slice_info.config" in names:
                 try:
                     root = ET.fromstring(zf.read("Metadata/slice_info.config").decode("utf-8"))
                     plate, _ = bambu_preflight._select_plate_from_xml(root, plate_index=plate_index)
@@ -183,8 +210,6 @@ def _extract_waste_and_cost(
                 except (ET.ParseError, ValueError, UnicodeDecodeError):
                     pass
 
-            est_cost: Optional[float] = None
-            cost_source = "unavailable"
             if slot_grams and proj_costs:
                 total_usd = 0.0
                 all_priced = True
@@ -196,8 +221,14 @@ def _extract_waste_and_cost(
                     total_usd += (grams / 1000.0) * rate
                 if all_priced:
                     est_cost = round(total_usd, 2)
-                    cost_source = "project_profile"
-            elif isinstance(total_weight_g, (int, float)) and total_weight_g > 0 and proj_costs and proj_costs[0] is not None:
+                    cost_source = "reconciled_profile" if reconciled_slot_grams is not None else "project_profile"
+            elif (
+                reconciled_slot_grams is None
+                and isinstance(total_weight_g, (int, float))
+                and total_weight_g > 0
+                and proj_costs
+                and proj_costs[0] is not None
+            ):
                 est_cost = round((float(total_weight_g) / 1000.0) * proj_costs[0], 2)
                 cost_source = "project_profile"
 
@@ -209,92 +240,78 @@ def _extract_waste_and_cost(
                     "cost_source": cost_source,
                 }
 
-            raw_gcode = zf.read(gcode_member).decode("utf-8", errors="replace")
+            with zf.open(gcode_member, "r") as gcode_stream:
+                for raw_bytes in gcode_stream:
+                    line = raw_bytes.decode("utf-8", errors="replace").strip()
+                    if not line:
+                        continue
+                    if line.startswith(";"):
+                        if not densities:
+                            m_den = bambu_preflight._RE_DENSITY_HEADER.match(line)
+                            if m_den:
+                                densities = bambu_preflight._parse_header_floats(m_den.group(1))
+                                continue
+                        if not diameters:
+                            m_dia = bambu_preflight._RE_DIAMETER_HEADER.match(line)
+                            if m_dia:
+                                diameters = bambu_preflight._parse_header_floats(m_dia.group(1))
+                                continue
+                        if line == "; FLUSH_START":
+                            in_flush = True
+                        elif line == "; FLUSH_END":
+                            in_flush = False
+                        elif line.startswith("; FEATURE:"):
+                            feat = line.split(":", 1)[1].strip().lower()
+                            in_tower = feat == "prime tower"
+                        continue
+
+                    code = line.split(";", 1)[0].strip()
+                    if not code:
+                        continue
+                    if bambu_preflight._RE_M83_CMD.match(code):
+                        relative_ext = True
+                        continue
+                    if bambu_preflight._RE_M82_CMD.match(code):
+                        relative_ext = False
+                        continue
+                    m_g92 = bambu_preflight._RE_G92_CMD.match(code)
+                    if m_g92:
+                        m_e = bambu_preflight._RE_E_PARAM.search(m_g92.group(1))
+                        if m_e:
+                            abs_e = float(m_e.group(1))
+                        continue
+                    m_m620 = bambu_preflight._RE_M620_CMD.match(code)
+                    if m_m620:
+                        m_slot = bambu_preflight._RE_M620_SLOT.search(m_m620.group(1).strip())
+                        if m_slot:
+                            s_idx = int(m_slot.group(1))
+                            if s_idx < 255 and s_idx not in bambu_preflight.GCODE_UNLOAD_SENTINELS:
+                                active_tool = s_idx
+                        continue
+                    m_tool = bambu_preflight._RE_TOOL_CMD.match(code)
+                    if m_tool:
+                        t_idx = int(m_tool.group(1))
+                        if t_idx < 255 and t_idx not in bambu_preflight.GCODE_UNLOAD_SENTINELS:
+                            active_tool = t_idx
+                        continue
+                    m_mv = bambu_preflight._RE_EXT_MOVE_CMD.match(code)
+                    if m_mv:
+                        m_e = bambu_preflight._RE_E_PARAM.search(m_mv.group(1))
+                        if m_e:
+                            e_val = float(m_e.group(1))
+                            delta = e_val if relative_ext else (e_val - abs_e)
+                            if not relative_ext:
+                                abs_e = e_val
+                            if delta != 0.0:
+                                if delta > 0.0:
+                                    has_ext_moves = True
+                                total_mm_by_tool[active_tool] = total_mm_by_tool.get(active_tool, 0.0) + delta
+                                if in_flush:
+                                    flush_mm_by_tool[active_tool] = flush_mm_by_tool.get(active_tool, 0.0) + delta
+                                elif in_tower:
+                                    tower_mm_by_tool[active_tool] = tower_mm_by_tool.get(active_tool, 0.0) + delta
     except (zipfile.BadZipFile, OSError):
         return unavailable
-
-    # Stream net G-code extrusion per tool inside FLUSH_START..FLUSH_END and FEATURE: Prime tower sections.
-    densities: List[float] = []
-    diameters: List[float] = []
-    relative_ext = False
-    abs_e = 0.0
-    in_flush = False
-    in_tower = False
-    active_tool = 0
-    flush_mm_by_tool: Dict[int, float] = {}
-    tower_mm_by_tool: Dict[int, float] = {}
-    total_mm_by_tool: Dict[int, float] = {}
-    has_ext_moves = False
-
-    for raw_line in raw_gcode.splitlines():
-        line = raw_line.strip()
-        if not line:
-            continue
-        if line.startswith(";"):
-            if not densities:
-                m_den = bambu_preflight._RE_DENSITY_HEADER.match(line)
-                if m_den:
-                    densities = bambu_preflight._parse_header_floats(m_den.group(1))
-                    continue
-            if not diameters:
-                m_dia = bambu_preflight._RE_DIAMETER_HEADER.match(line)
-                if m_dia:
-                    diameters = bambu_preflight._parse_header_floats(m_dia.group(1))
-                    continue
-            if line == "; FLUSH_START":
-                in_flush = True
-            elif line == "; FLUSH_END":
-                in_flush = False
-            elif line.startswith("; FEATURE:"):
-                feat = line.split(":", 1)[1].strip().lower()
-                in_tower = feat == "prime tower"
-            continue
-
-        code = line.split(";", 1)[0].strip()
-        if not code:
-            continue
-        if bambu_preflight._RE_M83_CMD.match(code):
-            relative_ext = True
-            continue
-        if bambu_preflight._RE_M82_CMD.match(code):
-            relative_ext = False
-            continue
-        m_g92 = bambu_preflight._RE_G92_CMD.match(code)
-        if m_g92:
-            m_e = bambu_preflight._RE_E_PARAM.search(m_g92.group(1))
-            if m_e:
-                abs_e = float(m_e.group(1))
-            continue
-        m_m620 = bambu_preflight._RE_M620_CMD.match(code)
-        if m_m620:
-            m_slot = bambu_preflight._RE_M620_SLOT.search(m_m620.group(1).strip())
-            if m_slot:
-                s_idx = int(m_slot.group(1))
-                if s_idx < 255 and s_idx not in bambu_preflight.GCODE_UNLOAD_SENTINELS:
-                    active_tool = s_idx
-            continue
-        m_tool = bambu_preflight._RE_TOOL_CMD.match(code)
-        if m_tool:
-            t_idx = int(m_tool.group(1))
-            if t_idx < 255 and t_idx not in bambu_preflight.GCODE_UNLOAD_SENTINELS:
-                active_tool = t_idx
-            continue
-        m_mv = bambu_preflight._RE_EXT_MOVE_CMD.match(code)
-        if m_mv:
-            m_e = bambu_preflight._RE_E_PARAM.search(m_mv.group(1))
-            if m_e:
-                e_val = float(m_e.group(1))
-                delta = e_val if relative_ext else (e_val - abs_e)
-                if not relative_ext:
-                    abs_e = e_val
-                if delta != 0.0:
-                    if delta > 0.0:
-                        has_ext_moves = True
-                    total_mm_by_tool[active_tool] = total_mm_by_tool.get(active_tool, 0.0) + delta
-                    if in_flush:
-                        flush_mm_by_tool[active_tool] = flush_mm_by_tool.get(active_tool, 0.0) + delta
-                    elif in_tower:
-                        tower_mm_by_tool[active_tool] = tower_mm_by_tool.get(active_tool, 0.0) + delta
 
     if not has_ext_moves:
         return {
@@ -947,8 +964,24 @@ def run_slice_gate(
     if slice_succeeded and exported_3mf.is_file():
         plate_objects, obj_notes = _extract_plate_objects(exported_3mf, plate_index=resolved_plate)
         advisories.extend(obj_notes)
+        rec_grams_arg: Optional[Dict[int, float]] = None
+        rec_trusted = True
+        if reconciled_grams is not None:
+            rec_grams_arg = reconciled_grams.grams
+            # If reconciliation warned that G-code parsing failed or fell back under ambiguity, don't trust slot cost.
+            rec_trusted = bool(reconciled_grams.grams) and not any(
+                "retaining slice metadata" in w.lower() or "implausible" in w.lower()
+                for w in (reconciled_grams.warnings or [])
+            )
+        elif slice_summary.get("filaments"):
+            rec_grams_arg = {}
+            rec_trusted = False
         waste_and_cost = _extract_waste_and_cost(
-            exported_3mf, plate_index=resolved_plate, total_weight_g=slice_summary.get("weight_g")
+            exported_3mf,
+            plate_index=resolved_plate,
+            total_weight_g=slice_summary.get("weight_g"),
+            reconciled_slot_grams=rec_grams_arg,
+            reconciled_trusted=rec_trusted,
         )
     else:
         plate_objects = []

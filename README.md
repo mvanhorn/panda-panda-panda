@@ -158,7 +158,7 @@ python3 scripts/bambu_spools.py log-usage --from-3mf out/slice/plate.gcode.3mf -
 
 # Decode Bambu HMS / print_error codes with recovery runbooks, or plan AMS/bed drying
 python3 scripts/bambu_hms.py decode 0700-8006
-python3 scripts/bambu_hms.py decode --status out/status.json
+python3 scripts/bambu_hms.py inspect-status --status-file out/status.json
 python3 scripts/bambu_hms.py drying-plan --material petg --ams-type ams_2_pro --printer p2s
 
 # Record a verified print, log outcomes/fixes, and query local print history

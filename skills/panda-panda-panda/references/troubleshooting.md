@@ -7,7 +7,7 @@ Follow these exact recovery steps when a live print pauses or a finished print h
 Before guessing a fix, run `bambu_hms.py` on the live `status.json` or raw code (reads local Bambu Studio `hms_en_*.json` catalogs first, then falls back to the built-in offline catalog and runbooks):
 
 ```bash
-python3 scripts/bambu_hms.py decode --status out/status.json
+python3 scripts/bambu_hms.py inspect-status --status-file out/status.json
 python3 scripts/bambu_hms.py decode 0700-8006
 python3 scripts/bambu_hms.py drying-plan --material petg --ams-type ams_2_pro --printer p2s
 ```

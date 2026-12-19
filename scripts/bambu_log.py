@@ -125,6 +125,7 @@ def _extract_3mf_summary(path: Path, plate_index: Optional[int] = None) -> Dict[
     try:
         with zipfile.ZipFile(path, "r") as zf:
             names = set(zf.namelist())
+            proj_ftypes: List[str] = []
             if "Metadata/project_settings.config" in names:
                 proj = json.loads(zf.read("Metadata/project_settings.config").decode("utf-8"))
                 profile = bambu_printers.printer_from_project(proj)
@@ -136,8 +137,11 @@ def _extract_3mf_summary(path: Path, plate_index: Optional[int] = None) -> Dict[
                 if proj.get("print_settings_id"):
                     out["preset"] = str(proj["print_settings_id"])
                 ftypes = proj.get("filament_type")
-                if isinstance(ftypes, list) and ftypes:
-                    out["materials"] = sorted({str(t).strip().upper() for t in ftypes if str(t).strip()})
+                if isinstance(ftypes, list):
+                    proj_ftypes = [str(t).strip().upper() for t in ftypes]
+
+            used_materials: List[str] = []
+            has_plate_filament_telemetry = False
             if "Metadata/slice_info.config" in names:
                 root = ET.fromstring(zf.read("Metadata/slice_info.config").decode("utf-8"))
                 try:
@@ -161,6 +165,50 @@ def _extract_3mf_summary(path: Path, plate_index: Optional[int] = None) -> Dict[
                     objs = plate.findall("object")
                     if objs:
                         out["object_count"] = len(objs)
+                    # Only record materials actually used by the selected plate (never unused configured slots).
+                    filament_els = plate.findall("filament")
+                    if filament_els:
+                        has_plate_filament_telemetry = True
+                    for fel in filament_els:
+                        try:
+                            ug = float(fel.attrib.get("used_g", "0"))
+                            used_m = float(fel.attrib.get("used_m", "0"))
+                        except ValueError:
+                            ug, used_m = 0.0, 0.0
+                        if ug <= 0.0 and used_m <= 0.0:
+                            continue
+                        ftype = str(fel.attrib.get("type") or "").strip().upper()
+                        if not ftype:
+                            try:
+                                fid = int(fel.attrib.get("id", "0"))
+                                if 1 <= fid <= len(proj_ftypes):
+                                    ftype = proj_ftypes[fid - 1]
+                            except ValueError:
+                                ftype = ""
+                        if ftype:
+                            used_materials.append(ftype)
+            if not has_plate_filament_telemetry and "Metadata/model_settings.config" in names and proj_ftypes:
+                # Unsliced .3mf (or slice_info without <filament> tags): restrict to extruders referenced in model_settings.
+                try:
+                    mroot = ET.fromstring(zf.read("Metadata/model_settings.config").decode("utf-8"))
+                    used_ex: List[int] = []
+                    for meta in mroot.iter("metadata"):
+                        if meta.attrib.get("key") == "extruder":
+                            val = str(meta.attrib.get("value") or "").strip()
+                            if val.isdigit():
+                                used_ex.append(int(val))
+                    if used_ex:
+                        has_plate_filament_telemetry = True
+                    for ex_id in sorted(set(used_ex)):
+                        if 1 <= ex_id <= len(proj_ftypes) and proj_ftypes[ex_id - 1]:
+                            used_materials.append(proj_ftypes[ex_id - 1])
+                except ET.ParseError:
+                    pass
+
+            if used_materials:
+                out["materials"] = sorted(set(used_materials))
+            elif proj_ftypes and not has_plate_filament_telemetry:
+                out["materials"] = sorted({m for m in proj_ftypes if m})
     except (zipfile.BadZipFile, OSError, json.JSONDecodeError, ET.ParseError, UnicodeDecodeError) as exc:
         raise LogError(f"Failed to read metadata from {path}: {exc}") from exc
     return out
@@ -184,7 +232,6 @@ def _validate_and_load_verdict(verdict_path: Path, expected_3mf: Optional[Path] 
         actual_sha = _sha256_file(expected_3mf)
         recorded_exported_sha = data.get("exported_3mf_sha256")
         recorded_input_sha = data.get("input_sha256")
-        recorded_exported_path = data.get("exported_3mf_path")
         if recorded_exported_sha:
             if actual_sha != recorded_exported_sha and actual_sha != recorded_input_sha:
                 raise LogError(
@@ -197,16 +244,10 @@ def _validate_and_load_verdict(verdict_path: Path, expected_3mf: Optional[Path] 
                     f"Archive SHA-256 mismatch between {expected_3mf.name} ({actual_sha[:12]}...) "
                     f"and slice verdict input_sha256 ({str(recorded_input_sha)[:12]}...)."
                 )
-        elif recorded_exported_path:
-            if Path(recorded_exported_path).resolve() != expected_3mf.resolve():
-                raise LogError(
-                    f"Archive path mismatch: {expected_3mf.name} does not match verdict exported_3mf_path "
-                    f"{recorded_exported_path}."
-                )
         else:
             raise LogError(
-                f"Slice verdict {verdict_path.name} lacks exported_3mf_sha256/input_sha256/exported_3mf_path "
-                "identity and cannot be verified against --from-3mf."
+                f"Slice verdict {verdict_path.name} lacks exported_3mf_sha256/input_sha256 content hash "
+                "and cannot verify archive identity against --from-3mf."
             )
     return data
 
@@ -260,7 +301,11 @@ def record_entry(
     if resolved_printer:
         resolved_printer = bambu_printers.get_printer(resolved_printer).key
 
-    resolved_nozzle = str(nozzle_mm or meta_3mf.get("nozzle_mm") or "0.4").strip()
+    explicit_nozzle: Optional[str] = None
+    if nozzle_mm is not None and str(nozzle_mm).strip():
+        explicit_nozzle = str(nozzle_mm).strip()
+    elif meta_3mf.get("nozzle_mm") is not None:
+        explicit_nozzle = str(meta_3mf["nozzle_mm"]).strip()
     resolved_preset = str(preset or meta_3mf.get("preset") or "").strip() or None
     resolved_materials: List[str] = []
     if material:
@@ -289,7 +334,7 @@ def record_entry(
                 {
                     "name": resolved_name,
                     "printer": resolved_printer or existing.get("printer"),
-                    "nozzle_mm": resolved_nozzle,
+                    "nozzle_mm": explicit_nozzle or existing.get("nozzle_mm") or "0.4",
                     "preset": resolved_preset or existing.get("preset"),
                     "materials": resolved_materials or existing.get("materials") or [],
                     "weight_g": round(float(resolved_weight), 2) if resolved_weight is not None else existing.get("weight_g"),
@@ -318,7 +363,7 @@ def record_entry(
                 "updated_at": now_iso,
                 "name": resolved_name,
                 "printer": resolved_printer,
-                "nozzle_mm": resolved_nozzle,
+                "nozzle_mm": explicit_nozzle or "0.4",
                 "preset": resolved_preset,
                 "materials": resolved_materials,
                 "weight_g": round(float(resolved_weight), 2) if resolved_weight is not None else None,

@@ -169,3 +169,48 @@ def test_concurrent_record_preserves_every_entry(tmp_path: Path) -> None:
 
     assert not errors
     assert bambu_log.query_log(log_file, limit=50)["count"] == 8
+
+
+def test_greptile_pr22_nozzle_preservation_used_materials_and_hash_only_verdicts(tmp_path: Path) -> None:
+    log_file = tmp_path / "print_log.json"
+
+    # 1. Re-recording by job_key without --nozzle must preserve existing 0.6 nozzle
+    bambu_log.record_entry(log_file, name="hook", printer="p1s", nozzle_mm="0.6", job_key="job_nozzle", notes="v1")
+    upd = bambu_log.record_entry(log_file, name="hook", job_key="job_nozzle", notes="v2")
+    assert upd["action"] == "updated"
+    assert upd["entry"]["nozzle_mm"] == "0.6"
+    assert upd["entry"]["notes"] == "v2"
+
+    # 2. Only materials actually used on the selected plate enter history (not unused configured PETG slot)
+    arch = tmp_path / "pla_only_in_dual_project.gcode.3mf"
+    proj = {
+        "printer_model": "Bambu Lab P1S",
+        "nozzle_diameter": ["0.4"],
+        "print_settings_id": "0.20mm Standard @BBL X1C",
+        "filament_type": ["PLA", "PETG"],
+    }
+    slice_info = (
+        '<config><plate>'
+        '<metadata key="index" value="1"/>'
+        '<metadata key="prediction" value="1200"/>'
+        '<metadata key="weight" value="18.0"/>'
+        '<filament id="1" type="PLA" used_g="18.0"/>'
+        '<filament id="2" type="PETG" used_g="0.0"/>'
+        '</plate></config>'
+    )
+    with zipfile.ZipFile(arch, "w") as zf:
+        zf.writestr("Metadata/project_settings.config", json.dumps(proj))
+        zf.writestr("Metadata/slice_info.config", slice_info)
+
+    rec = bambu_log.record_entry(log_file, from_3mf=arch)
+    assert rec["entry"]["materials"] == ["PLA"]
+
+    # 3. Path-only verdict without content SHA-256 hash must be rejected
+    path_only_verdict = tmp_path / "path_only.json"
+    path_only_verdict.write_text(
+        json.dumps({"verdict": "PROCEED", "exported_3mf_path": str(arch.resolve())}),
+        encoding="utf-8",
+    )
+    with pytest.raises(bambu_log.LogError, match="lacks exported_3mf_sha256/input_sha256"):
+        bambu_log.record_entry(log_file, from_3mf=arch, slice_verdict=path_only_verdict)
+

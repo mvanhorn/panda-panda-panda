@@ -11,6 +11,12 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
+_SCRIPT_DIR = Path(__file__).resolve().parent
+if str(_SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPT_DIR))
+
+import bambu_printers  # noqa: E402
+
 
 DEFAULT_HMS_DIRS = (
     Path.home() / "Library" / "Application Support" / "BambuStudio" / "hms" / "local",
@@ -587,13 +593,14 @@ def decode_code(token: str, hms_dir: Optional[Path] = None) -> Dict[str, Any]:
 
 
 def decode_status_errors(raw_status: Mapping[str, Any], hms_dir: Optional[Path] = None) -> Dict[str, Any]:
-    """Decode `hms` list and raw `print_error` from a printer status payload before numeric coercion."""
+    """Decode `hms` list and raw `print_error` from raw or preflight-normalized printer status payloads."""
     hms_raw = raw_status.get("hms")
     if hms_raw is None and isinstance(raw_status.get("print"), Mapping):
         hms_raw = raw_status["print"].get("hms")
-    hms_telemetry_present = isinstance(hms_raw, list)
+
     alerts: List[Dict[str, Any]] = []
     if isinstance(hms_raw, list):
+        hms_telemetry_present = True
         for item in hms_raw:
             if isinstance(item, Mapping) and "attr" in item and "code" in item:
                 try:
@@ -605,13 +612,28 @@ def decode_status_errors(raw_status: Mapping[str, Any], hms_dir: Optional[Path] 
                     alerts.append(decode_code(item, hms_dir=hms_dir))
                 except ValueError:
                     continue
+    elif isinstance(raw_status.get("hms_alerts"), list):
+        # Preserve already-normalized output from `bambu_preflight.py status`.
+        hms_telemetry_present = bool(raw_status.get("hms_telemetry_present", True))
+        for item in raw_status["hms_alerts"]:
+            if isinstance(item, Mapping):
+                alerts.append(dict(item))
+            elif isinstance(item, str) and item.strip():
+                try:
+                    alerts.append(decode_code(item, hms_dir=hms_dir))
+                except ValueError:
+                    continue
+    else:
+        hms_telemetry_present = False
 
     raw_pe = raw_status.get("print_error")
     if raw_pe is None and isinstance(raw_status.get("print"), Mapping):
         raw_pe = raw_status["print"].get("print_error")
-    print_error_telemetry_present = raw_pe is not None
+    print_error_telemetry_present = raw_pe is not None or ("print_error_decoded" in raw_status)
     print_error_decoded: Optional[Dict[str, Any]] = None
-    if raw_pe is not None:
+    if isinstance(raw_status.get("print_error_decoded"), Mapping) and raw_pe in (None, 0, "0", ""):
+        print_error_decoded = dict(raw_status["print_error_decoded"])
+    elif raw_pe is not None:
         try:
             print_error_decoded = decode_print_error(raw_pe, hms_dir=hms_dir)
         except ValueError:
@@ -628,6 +650,8 @@ def decode_status_errors(raw_status: Mapping[str, Any], hms_dir: Optional[Path] 
                 "runbook_id": None,
                 "runbook_steps": [],
             }
+    if print_error_decoded is None and isinstance(raw_status.get("print_error_decoded"), Mapping):
+        print_error_decoded = dict(raw_status["print_error_decoded"])
 
     has_fatal = any(a.get("severity") == "fatal" for a in alerts) or bool(
         print_error_decoded and print_error_decoded.get("severity") == "fatal"
@@ -641,29 +665,51 @@ def decode_status_errors(raw_status: Mapping[str, Any], hms_dir: Optional[Path] 
     }
 
 
-def plan_drying(material: str, ams_type: str = "ams_2_pro") -> Dict[str, Any]:
-    """Compute a hardware-safe Bambu drying plan honoring 45 C floor, PLA 55 C cap, and unit limits."""
+def plan_drying(
+    material: str,
+    ams_type: str = "ams_2_pro",
+    printer: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Compute a hardware-safe Bambu drying plan honoring 45 C floor, PLA 55 C cap, printer enclosure, and unit limits."""
     mat_key = _normalize_material_key(material)
     profile = MATERIAL_DRYING_PROFILES.get(mat_key, MATERIAL_DRYING_PROFILES["pla"])
     unit_key = str(ams_type or "ams").strip().lower()
     cap = AMS_DRYING_CAPABILITIES.get(unit_key, AMS_DRYING_CAPABILITIES["ams"])
+    printer_prof = bambu_printers.get_printer(printer) if printer else None
+    enclosed_bed_ok = bool(printer_prof.enclosed) if printer_prof is not None else None
 
     target_temp = max(45, int(profile["temp_c"]))
     max_safe = int(profile["max_safe_temp_c"])
     hours = int(profile["hours"])
 
     if not cap["active_drying"]:
+        if enclosed_bed_ok is False:
+            note = (
+                f"{unit_key} has no built-in active heater and {printer_prof.name} is open-frame "
+                f"(enclosed bed drying is unsafe/unsupported); dry {mat_key.upper()} in an external filament dryer "
+                f"at {target_temp} C for {hours}h (do not exceed {max_safe} C)."
+            )
+        elif enclosed_bed_ok is True:
+            note = (
+                f"{unit_key} has no built-in active heater; dry {mat_key.upper()} in an external filament dryer "
+                f"or via {printer_prof.name}'s enclosed bed-drying cycle at {target_temp} C for {hours}h "
+                f"(do not exceed {max_safe} C)."
+            )
+        else:
+            note = (
+                f"{unit_key} has no built-in active heater; dry {mat_key.upper()} in an external filament dryer "
+                f"at {target_temp} C for {hours}h (do not exceed {max_safe} C)."
+            )
         return {
             "verdict": "OK",
             "material": mat_key,
             "ams_type": unit_key,
+            "printer": printer_prof.key if printer_prof else None,
+            "enclosed_bed_drying_supported": enclosed_bed_ok,
             "supported": False,
             "recommended_temp_c": target_temp,
             "recommended_hours": hours,
-            "note": (
-                f"{unit_key} has no built-in active heater; dry {mat_key.upper()} in an external filament dryer "
-                f"at {target_temp} C for {hours}h (do not exceed {max_safe} C)."
-            ),
+            "note": note,
         }
 
     unit_max = int(cap["max_temp_c"])
@@ -680,6 +726,8 @@ def plan_drying(material: str, ams_type: str = "ams_2_pro") -> Dict[str, Any]:
         "verdict": "OK",
         "material": mat_key,
         "ams_type": unit_key,
+        "printer": printer_prof.key if printer_prof else None,
+        "enclosed_bed_drying_supported": enclosed_bed_ok,
         "supported": True,
         "limited_by_unit_max": limited,
         "recommended_temp_c": effective_temp,
@@ -737,12 +785,13 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Decode Bambu Lab HMS / print_error codes and plan safe AMS drying.")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_dec = sub.add_parser("decode", help="Decode one or more HMS or print_error codes.")
-    p_dec.add_argument("codes", nargs="+", help="16-hex HMS codes (e.g. HMS_0700_0100_0002_0001) or 8-hex print_error codes (e.g. 0700-8006).")
+    p_dec = sub.add_parser("decode", help="Decode one or more HMS or print_error codes (or a status JSON via --status).")
+    p_dec.add_argument("codes", nargs="*", help="16-hex HMS codes (e.g. HMS_0700_0100_0002_0001) or 8-hex print_error codes (e.g. 0700-8006).")
+    p_dec.add_argument("--status", "--status-file", dest="status_file", default=None, help="Optional raw or normalized printer status JSON to inspect.")
     p_dec.add_argument("--hms-dir", default=None, help="Optional directory containing Bambu Studio hms_en_*.json files.")
 
     p_st = sub.add_parser("inspect-status", help="Decode HMS alerts, print_error, and AMS humidity from a status JSON file.")
-    p_st.add_argument("--status-file", required=True, help="Path to raw or normalized printer status JSON.")
+    p_st.add_argument("--status-file", "--status", dest="status_file", required=True, help="Path to raw or normalized printer status JSON.")
     p_st.add_argument("--hms-dir", default=None, help="Optional directory containing Bambu Studio hms_en_*.json files.")
 
     p_dry = sub.add_parser("drying-plan", help="Compute a hardware-safe AMS drying recommendation.")
@@ -753,11 +802,21 @@ def main(argv: Optional[List[str]] = None) -> int:
         choices=sorted(AMS_DRYING_CAPABILITIES),
         help="AMS hardware unit type (default ams_2_pro).",
     )
+    p_dry.add_argument("--printer", default=None, help="Optional Bambu printer key (checks enclosed vs open-frame bed drying).")
 
     args = parser.parse_args(argv)
     try:
         if args.command == "decode":
             hms_dir = Path(args.hms_dir).expanduser() if args.hms_dir else None
+            if args.status_file and args.codes:
+                raise ValueError("Pass either positional HMS/error codes or --status <status.json>, not both.")
+            if args.status_file:
+                raw = json.loads(Path(args.status_file).read_text(encoding="utf-8"))
+                err_info = decode_status_errors(raw, hms_dir=hms_dir)
+                print(json.dumps({"verdict": "OK", **err_info}, indent=2))
+                return 0
+            if not args.codes:
+                raise ValueError("Provide at least one HMS/error code or pass --status <status.json>.")
             decoded = [decode_code(c, hms_dir=hms_dir) for c in args.codes]
             print(json.dumps({"verdict": "OK", "decoded": decoded}, indent=2))
             return 0
@@ -768,7 +827,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(json.dumps({"verdict": "OK", **err_info}, indent=2))
             return 0
         if args.command == "drying-plan":
-            plan = plan_drying(args.material, args.ams_type)
+            plan = plan_drying(args.material, args.ams_type, printer=args.printer)
             print(json.dumps(plan, indent=2))
             return 0
     except Exception as exc:

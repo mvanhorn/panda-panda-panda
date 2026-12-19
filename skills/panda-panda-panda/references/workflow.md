@@ -304,7 +304,7 @@ SCRIPTS_ROOT="${PPP_SCRIPTS_DIR:-${PPP_HOME:-$HOME/.panda-panda-panda}/scripts}"
 
 # Decode an HMS or print_error code, or inspect all active alerts from live status.json
 python3 "$SCRIPTS_ROOT/bambu_hms.py" decode 0700-8006
-python3 "$SCRIPTS_ROOT/bambu_hms.py" decode --status "$PPP_RUN_DIR/status.json"
+python3 "$SCRIPTS_ROOT/bambu_hms.py" inspect-status --status-file "$PPP_RUN_DIR/status.json"
 
 # Plan a hardware-safe drying cycle (AMS 2 Pro / AMS HT active drying vs enclosed bed fallback)
 python3 "$SCRIPTS_ROOT/bambu_hms.py" drying-plan --material petg --ams-type ams_2_pro --printer p2s
