@@ -106,7 +106,7 @@ AUTO_PRIME_TOWER_BRIM_MM = 3.0
 MAX_AUTO_FLUSH_MM3 = 900
 DEFAULT_NOZZLE_VOLUME_MM3 = 130.0
 
-# Verified Bambu Studio 2.9.2.62 filament presets (temperatures in C, density in g/cm^3, MVS in mm^3/s).
+# Verified Bambu Studio 2.9.2.62 filament presets (temperatures in C, density in g/cm^3, MVS in mm^3/s, cooling in %).
 MATERIAL_PRESETS: Dict[str, Dict[str, Any]] = {
     "pla": {
         "filament_type": "PLA",
@@ -119,6 +119,11 @@ MATERIAL_PRESETS: Dict[str, Dict[str, Any]] = {
         "filament_max_volumetric_speed": "21",
         "filament_flow_ratio": "0.98",
         "filament_cost": "15.99",
+        "fan_min_speed": "100",
+        "fan_max_speed": "100",
+        "aux_fan_speed": "70",
+        "overhang_fan_speed": "100",
+        "close_fan_the_first_x_layers": "1",
         "abrasive": False,
         "needs_enclosure": False,
     },
@@ -133,6 +138,11 @@ MATERIAL_PRESETS: Dict[str, Dict[str, Any]] = {
         "filament_max_volumetric_speed": "22",
         "filament_flow_ratio": "0.98",
         "filament_cost": "15.99",
+        "fan_min_speed": "100",
+        "fan_max_speed": "100",
+        "aux_fan_speed": "70",
+        "overhang_fan_speed": "100",
+        "close_fan_the_first_x_layers": "1",
         "abrasive": False,
         "needs_enclosure": False,
     },
@@ -147,6 +157,11 @@ MATERIAL_PRESETS: Dict[str, Dict[str, Any]] = {
         "filament_max_volumetric_speed": "12",
         "filament_flow_ratio": "0.98",
         "filament_cost": "21.99",
+        "fan_min_speed": "100",
+        "fan_max_speed": "100",
+        "aux_fan_speed": "70",
+        "overhang_fan_speed": "100",
+        "close_fan_the_first_x_layers": "1",
         "abrasive": False,
         "needs_enclosure": False,
     },
@@ -161,6 +176,11 @@ MATERIAL_PRESETS: Dict[str, Dict[str, Any]] = {
         "filament_max_volumetric_speed": "15",
         "filament_flow_ratio": "0.98",
         "filament_cost": "31.99",
+        "fan_min_speed": "100",
+        "fan_max_speed": "100",
+        "aux_fan_speed": "0",
+        "overhang_fan_speed": "100",
+        "close_fan_the_first_x_layers": "1",
         "abrasive": True,
         "needs_enclosure": False,
     },
@@ -175,6 +195,11 @@ MATERIAL_PRESETS: Dict[str, Dict[str, Any]] = {
         "filament_max_volumetric_speed": "21",
         "filament_flow_ratio": "0.95",
         "filament_cost": "15.99",
+        "fan_min_speed": "20",
+        "fan_max_speed": "40",
+        "aux_fan_speed": "0",
+        "overhang_fan_speed": "100",
+        "close_fan_the_first_x_layers": "3",
         "abrasive": False,
         "needs_enclosure": False,
     },
@@ -189,6 +214,11 @@ MATERIAL_PRESETS: Dict[str, Dict[str, Any]] = {
         "filament_max_volumetric_speed": "15",
         "filament_flow_ratio": "0.95",
         "filament_cost": "13.99",
+        "fan_min_speed": "20",
+        "fan_max_speed": "40",
+        "aux_fan_speed": "0",
+        "overhang_fan_speed": "50",
+        "close_fan_the_first_x_layers": "3",
         "abrasive": False,
         "needs_enclosure": False,
     },
@@ -203,6 +233,11 @@ MATERIAL_PRESETS: Dict[str, Dict[str, Any]] = {
         "filament_max_volumetric_speed": "11.5",
         "filament_flow_ratio": "0.95",
         "filament_cost": "31.99",
+        "fan_min_speed": "5",
+        "fan_max_speed": "40",
+        "aux_fan_speed": "0",
+        "overhang_fan_speed": "100",
+        "close_fan_the_first_x_layers": "3",
         "abrasive": True,
         "needs_enclosure": False,
     },
@@ -217,6 +252,11 @@ MATERIAL_PRESETS: Dict[str, Dict[str, Any]] = {
         "filament_max_volumetric_speed": "16",
         "filament_flow_ratio": "0.95",
         "filament_cost": "15.99",
+        "fan_min_speed": "10",
+        "fan_max_speed": "60",
+        "aux_fan_speed": "0",
+        "overhang_fan_speed": "80",
+        "close_fan_the_first_x_layers": "3",
         "abrasive": False,
         "needs_enclosure": True,
     },
@@ -231,6 +271,11 @@ MATERIAL_PRESETS: Dict[str, Dict[str, Any]] = {
         "filament_max_volumetric_speed": "18",
         "filament_flow_ratio": "0.95",
         "filament_cost": "26.99",
+        "fan_min_speed": "25",
+        "fan_max_speed": "35",
+        "aux_fan_speed": "0",
+        "overhang_fan_speed": "80",
+        "close_fan_the_first_x_layers": "3",
         "abrasive": False,
         "needs_enclosure": True,
     },
@@ -245,6 +290,11 @@ MATERIAL_PRESETS: Dict[str, Dict[str, Any]] = {
         "filament_max_volumetric_speed": "12",
         "filament_flow_ratio": "1",
         "filament_cost": "38.99",
+        "fan_min_speed": "100",
+        "fan_max_speed": "100",
+        "aux_fan_speed": "70",
+        "overhang_fan_speed": "100",
+        "close_fan_the_first_x_layers": "1",
         "abrasive": False,
         "needs_enclosure": False,
     },
@@ -259,6 +309,11 @@ MATERIAL_PRESETS: Dict[str, Dict[str, Any]] = {
         "filament_max_volumetric_speed": "18",
         "filament_flow_ratio": "0.97",
         "filament_cost": "34.99",
+        "fan_min_speed": "20",
+        "fan_max_speed": "40",
+        "aux_fan_speed": "70",
+        "overhang_fan_speed": "100",
+        "close_fan_the_first_x_layers": "1",
         "abrasive": False,
         "needs_enclosure": False,
     },
@@ -273,6 +328,11 @@ MATERIAL_PRESETS: Dict[str, Dict[str, Any]] = {
         "filament_max_volumetric_speed": "18",
         "filament_flow_ratio": "0.94",
         "filament_cost": "36.99",
+        "fan_min_speed": "10",
+        "fan_max_speed": "40",
+        "aux_fan_speed": "0",
+        "overhang_fan_speed": "60",
+        "close_fan_the_first_x_layers": "3",
         "abrasive": False,
         "needs_enclosure": True,
     },
@@ -287,6 +347,11 @@ MATERIAL_PRESETS: Dict[str, Dict[str, Any]] = {
         "filament_max_volumetric_speed": "12",
         "filament_flow_ratio": "0.98",
         "filament_cost": "45.00",
+        "fan_min_speed": "20",
+        "fan_max_speed": "40",
+        "aux_fan_speed": "0",
+        "overhang_fan_speed": "50",
+        "close_fan_the_first_x_layers": "3",
         "abrasive": False,
         "needs_enclosure": True,
     },
@@ -301,6 +366,11 @@ MATERIAL_PRESETS: Dict[str, Dict[str, Any]] = {
         "filament_max_volumetric_speed": "8",
         "filament_flow_ratio": "0.96",
         "filament_cost": "79.99",
+        "fan_min_speed": "10",
+        "fan_max_speed": "30",
+        "aux_fan_speed": "0",
+        "overhang_fan_speed": "40",
+        "close_fan_the_first_x_layers": "3",
         "abrasive": True,
         "needs_enclosure": True,
     },
@@ -315,6 +385,11 @@ MATERIAL_PRESETS: Dict[str, Dict[str, Any]] = {
         "filament_max_volumetric_speed": "8",
         "filament_flow_ratio": "0.96",
         "filament_cost": "91.99",
+        "fan_min_speed": "10",
+        "fan_max_speed": "30",
+        "aux_fan_speed": "0",
+        "overhang_fan_speed": "40",
+        "close_fan_the_first_x_layers": "3",
         "abrasive": True,
         "needs_enclosure": True,
     },
@@ -329,6 +404,11 @@ MATERIAL_PRESETS: Dict[str, Dict[str, Any]] = {
         "filament_max_volumetric_speed": "8",
         "filament_flow_ratio": "0.96",
         "filament_cost": "195.99",
+        "fan_min_speed": "10",
+        "fan_max_speed": "30",
+        "aux_fan_speed": "0",
+        "overhang_fan_speed": "40",
+        "close_fan_the_first_x_layers": "3",
         "abrasive": True,
         "needs_enclosure": True,
     },
@@ -343,6 +423,11 @@ MATERIAL_PRESETS: Dict[str, Dict[str, Any]] = {
         "filament_max_volumetric_speed": "6",
         "filament_flow_ratio": "0.96",
         "filament_cost": "129.99",
+        "fan_min_speed": "10",
+        "fan_max_speed": "30",
+        "aux_fan_speed": "0",
+        "overhang_fan_speed": "40",
+        "close_fan_the_first_x_layers": "3",
         "abrasive": True,
         "needs_enclosure": True,
     },
@@ -357,6 +442,11 @@ MATERIAL_PRESETS: Dict[str, Dict[str, Any]] = {
         "filament_max_volumetric_speed": "12",
         "filament_flow_ratio": "1",
         "filament_cost": "39.98",
+        "fan_min_speed": "100",
+        "fan_max_speed": "100",
+        "aux_fan_speed": "70",
+        "overhang_fan_speed": "100",
+        "close_fan_the_first_x_layers": "1",
         "abrasive": False,
         "needs_enclosure": False,
     },
@@ -515,6 +605,20 @@ def _apply_material_presets(
                 _set_per_filament_slot_value(proj, "filament_flow_ratio", slot_idx, n_fil, spec["filament_flow_ratio"])
             if "filament_cost" not in overrides:
                 _set_per_filament_slot_value(proj, "filament_cost", slot_idx, n_fil, spec["filament_cost"])
+            if "fan_min_speed" not in overrides:
+                _set_per_filament_slot_value(proj, "fan_min_speed", slot_idx, n_fil, spec["fan_min_speed"])
+            if "fan_max_speed" not in overrides:
+                _set_per_filament_slot_value(proj, "fan_max_speed", slot_idx, n_fil, spec["fan_max_speed"])
+            if "additional_cooling_fan_speed" not in overrides:
+                _set_per_filament_slot_value(proj, "additional_cooling_fan_speed", slot_idx, n_fil, spec["aux_fan_speed"])
+            if "optional_cooling_fan_speed" not in overrides:
+                _set_per_filament_slot_value(proj, "optional_cooling_fan_speed", slot_idx, n_fil, spec["aux_fan_speed"])
+            if "overhang_fan_speed" not in overrides:
+                _set_per_filament_slot_value(proj, "overhang_fan_speed", slot_idx, n_fil, spec["overhang_fan_speed"])
+            if "close_fan_the_first_x_layers" not in overrides:
+                _set_per_filament_slot_value(
+                    proj, "close_fan_the_first_x_layers", slot_idx, n_fil, spec["close_fan_the_first_x_layers"]
+                )
             if "filament_settings_id" not in overrides:
                 fsids = proj.get("filament_settings_id")
                 if isinstance(fsids, list) and len(fsids) >= n_fil and len(fsids) % n_fil == 0:
@@ -1965,11 +2069,27 @@ def _parse_affine_3x4(transform_str: str) -> Tuple[List[float], float, float, fl
     return vals[:9], vals[9], vals[10], vals[11]
 
 
-def _format_affine_3x4(mat9: Sequence[float], tx: float, ty: float, tz: float) -> str:
-    """Format a 9-float linear 3x3 plus (tx, ty, tz) back into a 3MF transform string."""
-    parts = [f"{float(v):.6g}" for v in mat9]
-    parts.extend([f"{round(float(tx), 3):.3f}", f"{round(float(ty), 3):.3f}", f"{round(float(tz), 3):.3f}"])
-    return " ".join(parts)
+def _replace_affine_xy(transform_str: str, tx: float, ty: float) -> str:
+    """Replace ONLY the X and Y translation tokens of a 12-token 3MF transform, preserving rotation/scale/Z verbatim."""
+    tokens = str(transform_str or "1 0 0 0 1 0 0 0 1 0 0 0").split()
+    if len(tokens) != 12:
+        raise ValueError(f"Expected 12 floats in 3MF transform, got {len(tokens)}: {transform_str!r}")
+    out = list(tokens)
+    out[9] = f"{round(float(tx), 3):.3f}"
+    out[10] = f"{round(float(ty), 3):.3f}"
+    return " ".join(out)
+
+
+_STALE_SLICE_MEMBER_RE = re.compile(
+    r"^Metadata/(?:"
+    r"slice_info\.config"
+    r"|plate_\d+\.(?:gcode(?:\.md5)?|png|json)"
+    r"|plate_no_light_\d+\.png"
+    r"|top_\d+\.png"
+    r"|pick_\d+\.png"
+    r")$",
+    re.IGNORECASE,
+)
 
 
 def _rotated_xy_bounds(
@@ -2301,12 +2421,12 @@ def auto_layout_3mf(
         )
 
         arrange_items: List[Dict[str, Any]] = []
-        parsed_tfs: List[Tuple[List[float], float, float, float]] = []
+        original_tfs: List[str] = []
         for idx, item in enumerate(build_items):
             oid = item.attrib.get("objectid", str(idx))
             tf_str = item.attrib.get("transform", "1 0 0 0 1 0 0 0 1 0 0 0")
-            mat9, tx, ty, tz = _parse_affine_3x4(tf_str)
-            parsed_tfs.append((mat9, tx, ty, tz))
+            mat9, _tx, _ty, _tz = _parse_affine_3x4(tf_str)
+            original_tfs.append(tf_str)
             local_verts = _collect_local_verts("3D/3dmodel.model", oid, frozenset())
             if not local_verts:
                 raise ValueError(f"Build item objectid={oid} has no mesh vertices")
@@ -2325,7 +2445,7 @@ def auto_layout_3mf(
 
         arranged = auto_arrange_boxes(arrange_items, domain=domain, obstacles=obstacles, min_gap_mm=min_gap_mm)
 
-        # Rewrite ONLY the transform attribute on each <item ...> in 3D/3dmodel.model in original order.
+        # Rewrite ONLY the X and Y translation tokens on each <item ...> in 3D/3dmodel.model in original order.
         root_text = root_xml_bytes.decode("utf-8")
         item_tag_re = re.compile(r"<item\b[^>]*>")
         tf_attr_re = re.compile(r'\btransform="[^"]*"')
@@ -2335,11 +2455,10 @@ def auto_layout_3mf(
             idx = item_counter[0]
             item_counter[0] += 1
             tag = match.group(0)
-            if idx >= len(parsed_tfs):
+            if idx >= len(original_tfs):
                 return tag
-            mat9, _old_tx, _old_ty, tz = parsed_tfs[idx]
             pl = arranged["by_index"][idx]
-            new_tf = _format_affine_3x4(mat9, pl["tx"], pl["ty"], tz)
+            new_tf = _replace_affine_xy(original_tfs[idx], pl["tx"], pl["ty"])
             if tf_attr_re.search(tag):
                 return tf_attr_re.sub(f'transform="{new_tf}"', tag, count=1)
             if tag.endswith("/>"):
@@ -2347,16 +2466,20 @@ def auto_layout_3mf(
             return f'{tag[:-1]} transform="{new_tf}">'
 
         new_root_text = item_tag_re.sub(_rewrite_item, root_text)
-        if item_counter[0] != len(parsed_tfs):
-            raise RuntimeError(f"Expected {len(parsed_tfs)} <item> tags in 3D/3dmodel.model, rewrote {item_counter[0]}")
+        if item_counter[0] != len(original_tfs):
+            raise RuntimeError(f"Expected {len(original_tfs)} <item> tags in 3D/3dmodel.model, rewrote {item_counter[0]}")
 
         dst_3mf.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp_name = tempfile.mkstemp(prefix=".auto_layout_", suffix=".3mf", dir=str(dst_3mf.parent))
         os.close(fd)
         tmp_path = Path(tmp_name)
+        stripped_slice_files: List[str] = []
         try:
             with zipfile.ZipFile(tmp_path, "w", compression=zipfile.ZIP_DEFLATED) as zout:
                 for info in zin.infolist():
+                    if _STALE_SLICE_MEMBER_RE.match(info.filename):
+                        stripped_slice_files.append(info.filename)
+                        continue
                     if info.filename == "3D/3dmodel.model":
                         zout.writestr(info.filename, new_root_text.encode("utf-8"))
                     elif info.filename == "Metadata/project_settings.config" and proj_copy != proj:
@@ -2393,6 +2516,7 @@ def auto_layout_3mf(
         "min_gap_mm": min_gap_mm,
         "object_count": len(arranged["placements"]),
         "placements": arranged["placements"],
+        "stripped_stale_slice_files": stripped_slice_files,
         "audit_verdict": audit["verdict"],
         "audit_warnings": audit["warnings"],
     }
@@ -2833,9 +2957,9 @@ def pack_from_manifest(
             )
         arranged = auto_arrange_boxes(arrange_inputs, domain=domain, obstacles=obstacles, min_gap_mm=min_gap_mm)
         layout_placements = arranged["placements"]
-        for entry, (mat9, _old_tx, _old_ty, tz) in zip(build_items_data, parsed_item_tfs):
+        for entry in build_items_data:
             pl = arranged["by_index"][entry["index"]]
-            entry["transform"] = _format_affine_3x4(mat9, pl["tx"], pl["ty"], tz)
+            entry["transform"] = _replace_affine_xy(entry["transform"], pl["tx"], pl["ty"])
         mode_notes.append(f"auto-arranged {len(layout_placements)} object(s) with min_gap={min_gap_mm:g}mm")
 
     build_items_xml = [

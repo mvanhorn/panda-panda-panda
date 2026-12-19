@@ -3659,6 +3659,8 @@ def score_orientations(
     bed_x, bed_y, bed_z = bed_mm
 
     scene = _load_scene(input_path)
+    if scene.get("unresolved_refs"):
+        raise ValueError("Unresolved 3MF references: " + "; ".join(scene["unresolved_refs"]))
     verts: List[Tuple[float, float, float]] = []
     faces: List[Tuple[int, int, int]] = []
     for obj in scene["objects"]:
@@ -3770,9 +3772,19 @@ def score_orientations(
         footprint_area = max(dx * dy, 1.0)
         bed_contact_ratio = min(1.0, bed_contact_mm2 / footprint_area)
         aspect_ratio = dz / max(min(dx, dy), 0.5)
-        fits_bed = (dx <= bed_x + 1e-6 and dy <= bed_y + 1e-6 and dz <= bed_z + 1e-6) or (
-            dy <= bed_x + 1e-6 and dx <= bed_y + 1e-6 and dz <= bed_z + 1e-6
-        )
+        fits_direct = dx <= bed_x + 1e-6 and dy <= bed_y + 1e-6 and dz <= bed_z + 1e-6
+        fits_rot90 = dy <= bed_x + 1e-6 and dx <= bed_y + 1e-6 and dz <= bed_z + 1e-6
+        if not fits_direct and fits_rot90:
+            # Left-multiply by +90 deg Z rotation so returned matrix, Euler angles, and size genuinely fit the bed.
+            mat = (
+                (-mat[1][0], -mat[1][1], -mat[1][2]),
+                (mat[0][0], mat[0][1], mat[0][2]),
+                mat[2],
+            )
+            dx, dy = dy, dx
+            fits_bed = True
+        else:
+            fits_bed = fits_direct
 
         score = (
             100.0

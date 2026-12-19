@@ -4557,6 +4557,52 @@ def cmd_plan_swaps(args: argparse.Namespace) -> Dict[str, Any]:
 
     swaps: List[Dict[str, Any]] = []
     overflow: List[Dict[str, Any]] = []
+    # Track spool object behind each assigned bay so we can relocate a flexible kept/swapped spool if a
+    # nozzle-constrained material needs its bay (bipartite augmenting-path step, preserving minimum swaps).
+    spool_by_id: Dict[str, Dict[str, Any]] = {sp["id"]: sp for sp in resolved}
+
+    def _make_swap_entry(lbl: str, sp: Mapping[str, Any]) -> Dict[str, Any]:
+        prev = slot_table.get(lbl)
+        unassigned_prev = unassigned_table.get(lbl)
+        if prev is not None:
+            unload_desc: Optional[str] = f"{prev['name']} ({prev['hex']})"
+        elif unassigned_prev is not None:
+            unload_desc = "Unassigned seated spool (needs_manual_assignment)"
+        else:
+            unload_desc = None
+        entry = {
+            "slot": lbl,
+            "unload": unload_desc,
+            "load_spool_id": sp["id"],
+            "load": f"{sp['name']} ({sp['hex']})",
+            "hex": sp["hex"],
+            "traits": list(sp.get("traits") or []),
+        }
+        if lbl in bay_nozzle_map:
+            entry["nozzle"] = bay_nozzle_map[lbl].label
+        return entry
+
+    def _find_relocation_bay(for_sp: Mapping[str, Any]) -> Optional[Tuple[str, str]]:
+        """Find a currently kept or swapped bay `src_lbl` compatible with `for_sp` whose occupant can move to a free bay."""
+        # Prefer moving a swapped spool first, then a kept spool (minimizes extra physical swaps).
+        assigned_bays: List[Tuple[str, str, Dict[str, Any]]] = []
+        for item in swaps:
+            sp_occ = spool_by_id.get(item["load_spool_id"])
+            if sp_occ is not None:
+                assigned_bays.append(("swap", item["slot"], sp_occ))
+        for item in keep_slots:
+            sp_occ = spool_by_id.get(item["spool_id"])
+            if sp_occ is not None:
+                assigned_bays.append(("keep", item["slot"], sp_occ))
+
+        for _kind, src_lbl, occ_sp in assigned_bays:
+            if not _bay_compatible(src_lbl, for_sp):
+                continue
+            dest_candidates = [d for d in available_labels if _bay_compatible(d, occ_sp)]
+            if dest_candidates:
+                return src_lbl, dest_candidates[0]
+        return None
+
     # Assign nozzle-constrained materials first so they aren't crowded out of their required nozzle's bays.
     need_loading.sort(
         key=lambda sp: (
@@ -4569,25 +4615,30 @@ def cmd_plan_swaps(args: argparse.Namespace) -> Dict[str, Any]:
         if compat_avail:
             lbl = compat_avail[0]
             available_labels.remove(lbl)
-            prev = slot_table.get(lbl)
-            unassigned_prev = unassigned_table.get(lbl)
-            if prev is not None:
-                unload_desc: Optional[str] = f"{prev['name']} ({prev['hex']})"
-            elif unassigned_prev is not None:
-                unload_desc = "Unassigned seated spool (needs_manual_assignment)"
+            swaps.append(_make_swap_entry(lbl, sp))
+            continue
+
+        reloc = _find_relocation_bay(sp)
+        if reloc is not None:
+            src_lbl, dest_lbl = reloc
+            available_labels.remove(dest_lbl)
+            # Relocate occupant from src_lbl -> dest_lbl
+            moved_from_keep = next((k for k in keep_slots if k["slot"] == src_lbl), None)
+            if moved_from_keep is not None:
+                keep_slots.remove(moved_from_keep)
+                kept_labels.discard(src_lbl)
+                occ_sp = spool_by_id[moved_from_keep["spool_id"]]
+                swaps.append(_make_swap_entry(dest_lbl, occ_sp))
+                nozzle_warnings.append(
+                    f"Relocating {occ_sp['name']!r} from {src_lbl} to {dest_lbl} to free a compatible "
+                    f"{bay_nozzle_map[src_lbl].label if src_lbl in bay_nozzle_map else ''} nozzle bay for {sp['name']!r}."
+                )
             else:
-                unload_desc = None
-            swap_entry = {
-                "slot": lbl,
-                "unload": unload_desc,
-                "load_spool_id": sp["id"],
-                "load": f"{sp['name']} ({sp['hex']})",
-                "hex": sp["hex"],
-                "traits": list(sp.get("traits") or []),
-            }
-            if lbl in bay_nozzle_map:
-                swap_entry["nozzle"] = bay_nozzle_map[lbl].label
-            swaps.append(swap_entry)
+                moved_swap = next(s for s in swaps if s["slot"] == src_lbl)
+                swaps.remove(moved_swap)
+                occ_sp = spool_by_id[moved_swap["load_spool_id"]]
+                swaps.append(_make_swap_entry(dest_lbl, occ_sp))
+            swaps.append(_make_swap_entry(src_lbl, sp))
         else:
             overflow_item: Dict[str, Any] = {"spool_id": sp["id"], "name": sp["name"], "hex": sp["hex"]}
             if available_labels and bay_nozzle_map:

@@ -125,8 +125,8 @@ def test_auto_arrange_clears_cutter_zone_prime_tower_and_preserves_metadata(tmp_
         assert 'top_z="6.400"' in zf.read("Metadata/custom_gcode_per_layer.xml").decode("utf-8")
         root_xml = zf.read("3D/3dmodel.model").decode("utf-8")
         assert "0 -1 0 1 0 0 0 0 1 " in root_xml
-        assert " 0.500\"" in root_xml
-        assert " 1.000\"" in root_xml
+        assert ' 0.5"' in root_xml
+        assert ' 1.0"' in root_xml
 
 
 def test_auto_layout_existing_3mf_is_atomic_and_preserves_target_on_failure(tmp_path: Path) -> None:
@@ -416,3 +416,190 @@ def test_spools_expanded_catalog_and_h2c_dual_nozzle_swap_planning(tmp_path: Pat
     # PPA-CF CANNOT go on H2C right Vortek nozzle; must be assigned to a left-nozzle bay (B*)
     ppa_swap = [s for s in plan["swaps"] if s["load_spool_id"] == "custom_ppa"]
     assert len(ppa_swap) == 1 and ppa_swap[0]["nozzle"] == "left"
+
+
+def test_greptile_pr23_abs_cooling_stale_slice_strip_and_exact_transform_preservation(tmp_path: Path) -> None:
+    stl = _write_box_stl(tmp_path / "part.stl", 25.0, 25.0, 10.0)
+    # 1. ABS preset must update cooling speeds (not keep PLA 100/100/70), while preserving explicit overrides
+    man = tmp_path / "abs.json"
+    man.write_text(
+        json.dumps(
+            {
+                "printer": "p2s",
+                "project_overrides": {"overhang_fan_speed": ["95", "95", "95", "95"]},
+                "objects": [
+                    {
+                        "name": "rot_part",
+                        "transform": "0.70710678 -0.70710678 0 0.70710678 0.70710678 0 0 0 1 10 10 0.123456",
+                        "parts": [{"name": "rot_part", "source": str(stl), "extruder": 1}],
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    packed_3mf = tmp_path / "abs.3mf"
+    bambu_3mf_pack.pack_from_manifest(man, packed_3mf, material="abs", auto_arrange=True)
+    with zipfile.ZipFile(packed_3mf, "r") as zf:
+        proj = json.loads(zf.read("Metadata/project_settings.config").decode("utf-8"))
+        root_xml = zf.read("3D/3dmodel.model").decode("utf-8")
+    assert all(v == "10" for v in proj["fan_min_speed"])
+    assert all(v == "60" for v in proj["fan_max_speed"])
+    assert all(v == "0" for v in proj["additional_cooling_fan_speed"])
+    assert all(v == "0" for v in proj["optional_cooling_fan_speed"])
+    assert all(v == "3" for v in proj["close_fan_the_first_x_layers"])
+    # Explicit override preserved
+    assert proj["overhang_fan_speed"] == ["95", "95", "95", "95"]
+    # High-precision rotation and Z tokens preserved verbatim (no rounding)
+    assert "0.70710678 -0.70710678 0 0.70710678 0.70710678 0 0 0 1 " in root_xml
+    assert ' 0.123456"' in root_xml
+
+    # 2. auto-layout must strip stale generated slice outputs so old toolpaths never survive layout changes
+    sliced_in = tmp_path / "stale_sliced.gcode.3mf"
+    with zipfile.ZipFile(packed_3mf, "r") as zin, zipfile.ZipFile(sliced_in, "w") as zout:
+        for info in zin.infolist():
+            zout.writestr(info, zin.read(info.filename))
+        zout.writestr("Metadata/plate_1.gcode", "; stale gcode\nG1 X1 Y1 E1\n")
+        zout.writestr("Metadata/slice_info.config", "<config><plate/></config>")
+        zout.writestr("Metadata/plate_1.json", '{"bbox_objects": []}')
+        zout.writestr("Metadata/plate_1.png", b"\x89PNG\r\n\x1a\n")
+
+    relaid = tmp_path / "relaid.3mf"
+    res = bambu_3mf_pack.auto_layout_3mf(sliced_in, relaid)
+    assert res["verdict"] == "PROCEED"
+    assert set(res["stripped_stale_slice_files"]) == {
+        "Metadata/plate_1.gcode",
+        "Metadata/slice_info.config",
+        "Metadata/plate_1.json",
+        "Metadata/plate_1.png",
+    }
+    with zipfile.ZipFile(relaid, "r") as zf:
+        names = set(zf.namelist())
+        assert "Metadata/plate_1.gcode" not in names
+        assert "Metadata/slice_info.config" not in names
+        assert ' 0.123456"' in zf.read("3D/3dmodel.model").decode("utf-8")
+
+
+def test_greptile_pr23_h2c_relocates_kept_pla_to_free_right_bay_for_tpu(tmp_path: Path) -> None:
+    def _tray(idx: int, color: str, ftype: str, sub: str) -> Dict[str, object]:
+        return {
+            "id": str(idx),
+            "tray_color": color,
+            "tray_type": ftype,
+            "tray_sub_brands": sub,
+            "state": 11,
+            "remain": 80,
+            "tray_weight": "1000",
+            "tag_uid": f"TAG{idx:04d}CCDDEEFF",
+        }
+
+    # All 4 right bays (A1..A4) hold 4 requested PLA spools; B1 (left) holds requested TPU-AMS; B2..B4 are empty.
+    raw_h2c = {
+        "state": "IDLE",
+        "printer": {"model": "O1C2"},
+        "ams": {
+            "ams": {
+                "ams": [
+                    {
+                        "id": "0",
+                        "info": "2003",
+                        "tray": [
+                            _tray(0, "FFFFFFFF", "PLA", "PLA Basic"),
+                            _tray(1, "C12E1FFF", "PLA", "PLA Basic"),
+                            _tray(2, "0A2989FF", "PLA", "PLA Basic"),
+                            _tray(3, "F4EE2AFF", "PLA", "PLA Basic"),
+                        ],
+                    },
+                    {
+                        "id": "1",
+                        "info": "2103",
+                        "tray": [
+                            _tray(0, "000000FF", "TPU-AMS", "TPU for AMS"),
+                            _tray(1, "00000000", "", ""),
+                            _tray(2, "00000000", "", ""),
+                            _tray(3, "00000000", "", ""),
+                        ],
+                    },
+                ],
+                "tray_exist_bits": "1f",
+                "tray_is_bbl_bits": "1f",
+            }
+        },
+    }
+    status_path = tmp_path / "h2c_full_right.json"
+    status_path.write_text(json.dumps(bambu_preflight.normalize_printer_status(raw_h2c)), encoding="utf-8")
+
+    inv_path = tmp_path / "spools.json"
+    inv_path.write_text(
+        json.dumps(
+            {
+                "schema_version": "1.0",
+                "spools": [
+                    {"id": "bambu_10100", "code": "10100", "brand": "Bambu Lab", "material": "PLA Basic", "name": "Jade White", "hex": "#FFFFFF", "color_family": "white", "status": "on_hand", "qty": 1},
+                    {"id": "bambu_10200", "code": "10200", "brand": "Bambu Lab", "material": "PLA Basic", "name": "Red", "hex": "#C12E1F", "color_family": "red", "status": "on_hand", "qty": 1},
+                    {"id": "bambu_10601", "code": "10601", "brand": "Bambu Lab", "material": "PLA Basic", "name": "Blue", "hex": "#0A2989", "color_family": "blue", "status": "on_hand", "qty": 1},
+                    {"id": "bambu_10400", "code": "10400", "brand": "Bambu Lab", "material": "PLA Basic", "name": "Yellow", "hex": "#F4EE2A", "color_family": "yellow", "status": "on_hand", "qty": 1},
+                    {"id": "bambu_53101", "code": "53101", "brand": "Bambu Lab", "material": "TPU for AMS", "name": "TPU for AMS Black", "hex": "#000000", "color_family": "black", "status": "on_hand", "qty": 1},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    ns = argparse.Namespace(
+        file=str(inv_path),
+        ams_status=str(status_path),
+        live=False,
+        host=None,
+        printer="h2c",
+        slots=None,
+        colors="Jade White,Red,Blue,Yellow,TPU for AMS Black",
+    )
+    plan = bambu_spools.cmd_plan_swaps(ns)
+    assert plan["verdict"] == "OK"
+    assert plan["can_print_with_owned_spools"] is True
+    assert plan["overflow_colors"] == []
+    # TPU for AMS lands on a right-nozzle bay, and one PLA spool relocates to a left-nozzle bay
+    tpu_swaps = [s for s in plan["swaps"] if s["load_spool_id"] == "bambu_53101"]
+    assert len(tpu_swaps) == 1 and tpu_swaps[0]["nozzle"] == "right"
+    assert len(plan["keep_slots"]) == 3
+    assert len(plan["swaps"]) == 2
+
+
+def test_greptile_pr23_orient_rejects_unresolved_refs_and_applies_z90_for_swapped_fit(tmp_path: Path) -> None:
+    # 1. Flat 315 x 335 x 5 mm part on H2S (340 x 320 mm bed): only fits after +90 deg Z rotation!
+    plate_stl = _write_box_stl(tmp_path / "wide_y.stl", 315.0, 335.0, 5.0)
+    res = bambu_cad_preview.score_orientations(plate_stl, printer="h2s")
+    best = res["recommended"]
+    assert best["fits_build_volume"] is True
+    assert best["size_mm"][0] == pytest.approx(335.0, abs=0.1)
+    assert best["size_mm"][1] == pytest.approx(315.0, abs=0.1)
+    assert best["size_mm"][2] == pytest.approx(5.0, abs=0.1)
+    # Applying returned matrix to corner (315/2, 335/2, 0) must rotate Y into X (335mm along X, 315mm along Y)
+    m = best["rotation_matrix_3x3"]
+    rx = abs(m[0][0] * 315.0) + abs(m[0][1] * 335.0)
+    ry = abs(m[1][0] * 315.0) + abs(m[1][1] * 335.0)
+    assert rx <= 340.0 + 0.1 and ry <= 320.0 + 0.1
+
+    # 2. 3MF with one valid mesh and one missing component must raise ValueError (not return verdict='OK')
+    broken_3mf = tmp_path / "broken_ref.3mf"
+    with zipfile.ZipFile(broken_3mf, "w") as zf:
+        zf.writestr(
+            "3D/3dmodel.model",
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02" '
+            'xmlns:p="http://schemas.microsoft.com/3dmanufacturing/production/2015/06">\n'
+            '  <resources>\n'
+            '    <object id="1" type="model"><mesh><vertices>'
+            '<vertex x="0" y="0" z="0"/><vertex x="10" y="0" z="0"/><vertex x="0" y="10" z="0"/>'
+            '</vertices><triangles><triangle v1="0" v2="1" v3="2"/></triangles></mesh></object>\n'
+            '    <object id="2" type="model"><components>'
+            '<component p:path="/3D/Objects/missing.model" objectid="99"/>'
+            '</components></object>\n'
+            '  </resources>\n'
+            '  <build><item objectid="1"/><item objectid="2"/></build>\n'
+            '</model>\n',
+        )
+    with pytest.raises(ValueError, match="Unresolved 3MF references"):
+        bambu_cad_preview.score_orientations(broken_3mf)
+
