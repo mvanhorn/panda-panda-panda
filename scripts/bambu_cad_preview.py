@@ -55,6 +55,7 @@ RULE_LABELS: Dict[str, str] = {
     "solids": "not one piece",
     "mesh": "mesh has holes",
     "build_volume": "too big",
+    "bed_exclude_zone": "hits cutter corner",
     "floating": "starts on air",
     "overhang": "steep slope",
     "min_wall": "thin wall",
@@ -2210,22 +2211,29 @@ def inspect_cad(
     warnings: List[str] = []
     raw_findings: List[Finding] = []
 
+    eff_char_floor = (
+        min_character_height_mm
+        if abs(min_character_height_mm - DEFAULT_MIN_CHARACTER_HEIGHT_MM) > 1e-6 or nozzle_mm >= 0.4
+        else round(DEFAULT_MIN_CHARACTER_HEIGHT_MM * (nozzle_mm / 0.4), 1)
+    )
+
     if (
         profile == "detailed-character"
         and hw_max_height_mm is not None
-        and hw_max_height_mm < min_character_height_mm
+        and hw_max_height_mm < eff_char_floor
     ):
         raw_findings.append(
             Finding(
                 rule="profile_conflict",
                 severity="fail",
                 message=(
-                    f"Conflicting height rules: --profile detailed-character requires >= {min_character_height_mm:.1f}mm, "
-                    f"but hardware cap requires <= {hw_max_height_mm:.1f}mm ({', '.join(h['id'] for h in hw_specs)}). "
+                    f"Conflicting height rules: --profile detailed-character requires >= {eff_char_floor:.1f}mm "
+                    f"(for a {nozzle_mm:g}mm nozzle), but hardware cap requires <= {hw_max_height_mm:.1f}mm "
+                    f"({', '.join(h['id'] for h in hw_specs)}). "
                     "Use --profile simple-block (chunky low-detail shell with flat bed-printed face inlay) for small wind-up shells."
                 ),
                 plain=(
-                    f"detailed-character needs >= {min_character_height_mm:.0f}mm, which conflicts with the "
+                    f"detailed-character needs >= {eff_char_floor:.0f}mm, which conflicts with the "
                     f"<= {hw_max_height_mm:.0f}mm hardware height limit; switch to --profile simple-block"
                 ),
                 value=hw_max_height_mm,
@@ -2330,21 +2338,41 @@ def inspect_cad(
                 )
             )
 
-        if profile == "detailed-character" and size[2] < min_character_height_mm:
-            raw_findings.append(
-                Finding(
-                    rule="character_scale",
-                    severity="fail",
-                    message=(
-                        f"Object {obj_name} height {size[2]}mm is below the {min_character_height_mm:.1f}mm "
-                        f"detailed-character floor for a 0.4mm nozzle (risks smeared face/eye bands). "
-                        f"Scale up to >= {min_character_height_mm:.0f}mm or switch to --profile simple-block."
-                    ),
-                    plain=f"detailed character is only {size[2]:.0f}mm tall (needs >= {min_character_height_mm:.0f}mm for crisp facial details)",
-                    value=size[2],
-                    object_name=obj_name,
+        if profile == "detailed-character":
+            if size[2] < eff_char_floor:
+                raw_findings.append(
+                    Finding(
+                        rule="character_scale",
+                        severity="fail",
+                        message=(
+                            f"Object {obj_name} height {size[2]}mm is below the {eff_char_floor:.1f}mm "
+                            f"detailed-character floor for a {nozzle_mm:g}mm nozzle (risks smeared face/eye bands). "
+                            f"Scale up to >= {eff_char_floor:.0f}mm or switch to --profile simple-block."
+                        ),
+                        plain=f"detailed character is only {size[2]:.0f}mm tall (needs >= {eff_char_floor:.0f}mm for crisp facial details)",
+                        value=size[2],
+                        object_name=obj_name,
+                    )
                 )
-            )
+
+        if input_path.suffix.lower() == ".3mf" and printer_profile.bed_exclude_zones:
+            for zx0, zy0, zx1, zy1 in printer_profile.bed_exclude_zones:
+                if omin[0] < zx1 - 1e-6 and omax[0] > zx0 + 1e-6 and omin[1] < zy1 - 1e-6 and omax[1] > zy0 + 1e-6:
+                    raw_findings.append(
+                        Finding(
+                            rule="bed_exclude_zone",
+                            severity="fail",
+                            message=(
+                                f"Object {obj_name} (X=[{omin[0]:.1f}..{omax[0]:.1f}], Y=[{omin[1]:.1f}..{omax[1]:.1f}]) "
+                                f"overlaps {printer_profile.name} bed exclusion zone "
+                                f"X=[{zx0:g}..{zx1:g}], Y=[{zy0:g}..{zy1:g}] (filament cutter keepout)."
+                            ),
+                            plain=f"this part overlaps the {printer_profile.name} front-left filament cutter corner",
+                            value=max(0.0, min(omax[0], zx1) - max(omin[0], zx0)),
+                            where=(min(omax[0], zx1), min(omax[1], zy1), max(0.0, omin[2])),
+                            object_name=obj_name,
+                        )
+                    )
 
         if hw_max_height_mm is not None and size[2] > hw_max_height_mm + 1e-6:
             raw_findings.append(

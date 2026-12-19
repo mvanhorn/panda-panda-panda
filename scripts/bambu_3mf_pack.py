@@ -608,8 +608,13 @@ def _extract_prime_tower_bbox(
     }
 
 
+def _overlaps_exclude_zone(box: Mapping[str, float], zone: Tuple[float, float, float, float]) -> bool:
+    zx0, zy0, zx1, zy1 = zone
+    return box["x_min"] < zx1 - 1e-6 and box["x_max"] > zx0 + 1e-6 and box["y_min"] < zy1 - 1e-6 and box["y_max"] > zy0 + 1e-6
+
+
 def _fit_prime_tower(proj: Dict[str, Any], printer: bambu_printers.PrinterProfile, filaments: int) -> Optional[str]:
-    """Keep the prime tower inside the printable area when it would overhang either edge of the plate."""
+    """Keep the prime tower inside the printable area and outside bed exclusion zones."""
     box = _extract_prime_tower_bbox(proj, printer, filaments)
     if box is None:
         return None
@@ -618,9 +623,10 @@ def _fit_prime_tower(proj: Dict[str, Any], printer: bambu_printers.PrinterProfil
     margin = 2.0
     overhangs_low = box["x_min"] < BED_MIN_XY or box["y_min"] < BED_MIN_XY
     overhangs_high = box["x_max"] > bed_x - margin or box["y_max"] > bed_y - margin
-    if box == base_box and not overhangs_low and box["x_max"] <= bed_x + 1.0 and box["y_max"] <= bed_y + 1.0:
+    hits_exclude = any(_overlaps_exclude_zone(box, z) for z in printer.bed_exclude_zones)
+    if box == base_box and not overhangs_low and not hits_exclude and box["x_max"] <= bed_x + 1.0 and box["y_max"] <= bed_y + 1.0:
         return None  # the tower does not grow past the template footprint and fits on the plate
-    if not overhangs_low and not overhangs_high:
+    if not overhangs_low and not overhangs_high and not hits_exclude:
         return None
 
     tower_x, tower_y, _ = printer.prime_tower_defaults
@@ -648,6 +654,20 @@ def _fit_prime_tower(proj: Dict[str, Any], printer: bambu_printers.PrinterProfil
         max_ty = bed_y - y_plus
     new_x = min(max(tx, min_tx), max_tx)
     new_y = min(max(ty, min_ty), max_ty)
+    for zx0, zy0, zx1, zy1 in printer.bed_exclude_zones:
+        cand = {
+            "x_min": new_x - brim,
+            "x_max": new_x + x_plus,
+            "y_min": new_y - brim,
+            "y_max": new_y + y_plus,
+        }
+        if _overlaps_exclude_zone(cand, (zx0, zy0, zx1, zy1)):
+            pushed_x = min(max(zx1 + brim + 1.0, min_tx), max_tx)
+            pushed_y = min(max(zy1 + brim + 1.0, min_ty), max_ty)
+            if abs(pushed_x - new_x) <= abs(pushed_y - new_y) and pushed_x - brim >= zx1:
+                new_x = pushed_x
+            else:
+                new_y = pushed_y
     if abs(new_x - tx) < 1e-6 and abs(new_y - ty) < 1e-6:
         return None
     proj["wipe_tower_x"] = (
@@ -986,6 +1006,12 @@ def audit_3mf(
             if b["z_max"] > bed_z:
                 errors.append(f"Object id={b['object_id']} is {b['z_max']}mm tall; {profile.name} prints up to {bed_z:g}mm.")
                 continue
+            for zx0, zy0, zx1, zy1 in profile.bed_exclude_zones:
+                if _overlaps_exclude_zone(b, (zx0, zy0, zx1, zy1)):
+                    errors.append(
+                        f"Object id={b['object_id']} overlaps {profile.name} bed exclusion zone "
+                        f"(X=[{zx0:g}..{zx1:g}], Y=[{zy0:g}..{zy1:g}] filament cutter keepout): {span}"
+                    )
             if not profile.is_multi_nozzle:
                 continue
             if pinned_reach is not None:
@@ -1044,6 +1070,14 @@ def audit_3mf(
                 f"Prime tower (+brim) X=[{prime_tower_bbox['x_min']}..{prime_tower_bbox['x_max']}], "
                 f"Y=[{prime_tower_bbox['y_min']}..{prime_tower_bbox['y_max']}] extends outside the {profile.bed_label} plate."
             )
+        if prime_tower_bbox is not None:
+            for zx0, zy0, zx1, zy1 in profile.bed_exclude_zones:
+                if _overlaps_exclude_zone(prime_tower_bbox, (zx0, zy0, zx1, zy1)):
+                    errors.append(
+                        f"Prime tower (+brim) X=[{prime_tower_bbox['x_min']}..{prime_tower_bbox['x_max']}], "
+                        f"Y=[{prime_tower_bbox['y_min']}..{prime_tower_bbox['y_max']}] overlaps {profile.name} "
+                        f"bed exclusion zone X=[{zx0:g}..{zx1:g}], Y=[{zy0:g}..{zy1:g}]."
+                    )
         if grown_tower is not None:
             side = prime_tower_side_mm(tower_filaments, layer_h_val)
             if (

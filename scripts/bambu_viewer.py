@@ -559,6 +559,8 @@ def build_viewer_state(
     script_path: Optional[Path] = None,
     fn_name: str = "build",
     material: str = "pla",
+    printer: Optional[str] = None,
+    nozzle_mm: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Load scene + printability findings + optional parametric schema into server state."""
     tmp_dir: Optional[tempfile.TemporaryDirectory] = None
@@ -585,12 +587,15 @@ def build_viewer_state(
             findings = rcpt.get("findings") or []
         else:
             with tempfile.TemporaryDirectory(prefix="ppp_inspect_") as td:
-                rcpt = bambu_cad_preview.inspect_cad(
-                    model_path,
-                    render_png=False,
-                    receipt_path=Path(td) / "receipt.json",
-                    material=material,
-                )
+                inspect_kwargs: Dict[str, Any] = {
+                    "render_png": False,
+                    "receipt_path": Path(td) / "receipt.json",
+                    "material": material,
+                    "printer": printer,
+                }
+                if nozzle_mm is not None:
+                    inspect_kwargs["nozzle_mm"] = nozzle_mm
+                rcpt = bambu_cad_preview.inspect_cad(model_path, **inspect_kwargs)
                 findings = rcpt.get("findings") or []
     except Exception:
         if tmp_dir is not None:
@@ -603,6 +608,8 @@ def build_viewer_state(
         "script_path": script_path,
         "fn_name": fn_name,
         "material": material,
+        "printer": printer,
+        "nozzle_mm": nozzle_mm,
         "params": params_schema,
         "mesh": mesh_buf,
         "findings": findings,
@@ -705,12 +712,15 @@ def make_viewer_server(state: Dict[str, Any], host: str = "127.0.0.1", port: int
                         return
                     scene = bambu_cad_preview._load_scene(out_stl)
                     mesh_buf = _pack_scene_buffers(scene)
-                    rcpt = bambu_cad_preview.inspect_cad(
-                        out_stl,
-                        render_png=False,
-                        receipt_path=Path(td) / "receipt.json",
-                        material=state["material"],
-                    )
+                    inspect_kwargs: Dict[str, Any] = {
+                        "render_png": False,
+                        "receipt_path": Path(td) / "receipt.json",
+                        "material": state["material"],
+                        "printer": state.get("printer"),
+                    }
+                    if state.get("nozzle_mm") is not None:
+                        inspect_kwargs["nozzle_mm"] = state["nozzle_mm"]
+                    rcpt = bambu_cad_preview.inspect_cad(out_stl, **inspect_kwargs)
                     state["mesh"] = mesh_buf
                     state["findings"] = rcpt.get("findings") or []
                     self._send_json(200, {"mesh": mesh_buf, "findings": state["findings"]})
@@ -727,7 +737,13 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_srv.add_argument("--findings", default=None, help="Optional cad-preview-receipt.json with precomputed findings.")
     p_srv.add_argument("--script", default=None, help="Optional parametric Python part script exposing build(out_path=..., ...).")
     p_srv.add_argument("--fn", default="build", help="Function name in --script (default build).")
-    p_srv.add_argument("--material", choices=("pla", "petg", "abs", "asa", "pc", "pp"), default="pla")
+    p_srv.add_argument(
+        "--material",
+        choices=("pla", "petg", "abs", "asa", "pc", "pp", "tpu", "tpu-ams", "pps-cf", "ppa-cf"),
+        default="pla",
+    )
+    p_srv.add_argument("--printer", default=None, help="Target Bambu printer key (e.g. p2s, x1c, p1s, a1_mini, h2d).")
+    p_srv.add_argument("--nozzle", type=float, default=None, help="Target nozzle diameter in mm (e.g. 0.2, 0.4, 0.6, 0.8).")
     p_srv.add_argument("--port", type=int, default=0, help="Localhost port (default 0 for auto-pick).")
     p_srv.add_argument("--open", action="store_true", help="Open default browser automatically.")
 
@@ -740,6 +756,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 script_path=Path(args.script) if args.script else None,
                 fn_name=args.fn,
                 material=args.material,
+                printer=args.printer,
+                nozzle_mm=args.nozzle,
             )
             server = make_viewer_server(state, host="127.0.0.1", port=args.port)
             actual_port = server.server_address[1]
