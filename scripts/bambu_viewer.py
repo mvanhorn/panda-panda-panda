@@ -25,6 +25,7 @@ if str(_SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPT_DIR))
 
 import bambu_cad_preview  # noqa: E402
+import bambu_printers  # noqa: E402
 
 MAX_REBUILD_BODY_BYTES = 65536
 
@@ -582,10 +583,27 @@ def build_viewer_state(
         scene = bambu_cad_preview._load_scene(model_path)
         mesh_buf = _pack_scene_buffers(scene)
 
+        use_saved_receipt = False
         if findings_path is not None and findings_path.is_file():
             rcpt = json.loads(findings_path.read_text(encoding="utf-8"))
-            findings = rcpt.get("findings") or []
-        else:
+            printer_ok = True
+            if printer is not None:
+                want_printer = bambu_printers.get_printer(printer).key
+                printer_ok = str(rcpt.get("printer") or "").strip().lower() == want_printer
+            nozzle_ok = True
+            if nozzle_mm is not None:
+                try:
+                    nozzle_ok = abs(float(rcpt.get("nozzle_mm")) - float(nozzle_mm)) < 1e-6
+                except (TypeError, ValueError):
+                    nozzle_ok = False
+            material_ok = True
+            if rcpt.get("material") is not None and material != "pla":
+                material_ok = str(rcpt.get("material")).strip().lower() == material.lower()
+            if printer_ok and nozzle_ok and material_ok:
+                findings = rcpt.get("findings") or []
+                use_saved_receipt = True
+
+        if not use_saved_receipt:
             with tempfile.TemporaryDirectory(prefix="ppp_inspect_") as td:
                 inspect_kwargs: Dict[str, Any] = {
                     "render_png": False,

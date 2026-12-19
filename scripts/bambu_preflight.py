@@ -1191,10 +1191,15 @@ def evaluate_runway(
 
 
 def resolve_bambu_studio_bin(override: Optional[str] = None) -> Optional[Path]:
-    """Locate the Bambu Studio CLI binary across macOS, Linux, and Windows."""
-    candidates: List[Path] = []
+    """Locate the Bambu Studio CLI binary across macOS, Linux, and Windows.
+
+    An explicit `override` is authoritative: if it does not point to an executable file,
+    return None rather than silently falling back to another installed copy.
+    """
     if override:
-        candidates.append(Path(override).expanduser())
+        explicit = Path(override).expanduser()
+        return explicit if (explicit.is_file() and os.access(str(explicit), os.X_OK)) else None
+    candidates: List[Path] = []
     env_studio = os.environ.get("BAMBU_STUDIO_BIN", "").strip()
     if env_studio:
         candidates.append(Path(env_studio).expanduser())

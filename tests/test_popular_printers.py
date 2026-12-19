@@ -349,3 +349,81 @@ def test_character_scale_adapts_for_02mm_nozzle(tmp_path: Path) -> None:
         stl, render_png=False, receipt_path=tmp_path / "r02.json", profile="detailed-character", nozzle_mm=0.2
     )
     assert not any(f["rule"] == "character_scale" for f in rcpt_02["findings"])
+
+
+def test_greptile_diagonal_bar_clear_of_cutter_corner_passes(tmp_path: Path) -> None:
+    # Narrow diagonal bar from (5, 60) to (60, 5): bbox is [2..63, 2..63] (crosses [0..18, 0..28]),
+    # but actual mesh stays clear of the cutter corner (min x+y >= 61 >> 18+28=46).
+    p0 = (3.0, 58.0)
+    p1 = (7.0, 62.0)
+    p2 = (62.0, 7.0)
+    p3 = (58.0, 3.0)
+    v = [
+        (p0[0], p0[1], 0.0), (p1[0], p1[1], 0.0), (p2[0], p2[1], 0.0), (p3[0], p3[1], 0.0),
+        (p0[0], p0[1], 6.0), (p1[0], p1[1], 6.0), (p2[0], p2[1], 6.0), (p3[0], p3[1], 6.0),
+    ]
+    tris = [
+        (0, 2, 1), (0, 3, 2), (4, 5, 6), (4, 6, 7), (0, 1, 5), (0, 5, 4),
+        (2, 3, 7), (2, 7, 6), (0, 4, 7), (0, 7, 3), (1, 2, 6), (1, 6, 5),
+    ]
+    stl = tmp_path / "diag_bar.stl"
+    lines = ["solid diag"]
+    for tri in tris:
+        lines += ["  facet normal 0 0 1", "    outer loop"]
+        lines += [f"      vertex {v[i][0]:.4f} {v[i][1]:.4f} {v[i][2]:.4f}" for i in tri]
+        lines += ["    endloop", "  endfacet"]
+    lines.append("endsolid diag")
+    stl.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    man = tmp_path / "diag_man.json"
+    man.write_text(
+        json.dumps(
+            {
+                "objects": [
+                    {
+                        "name": "diag_bar",
+                        "transform": "1 0 0 0 1 0 0 0 1 0 0 0",
+                        "parts": [{"name": "diag_bar", "source": stl.name, "extruder": 1}],
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    out = tmp_path / "diag_x1c.3mf"
+    bambu_3mf_pack.pack_from_manifest(man, out, printer="x1c")
+    audit = bambu_3mf_pack.audit_3mf(out)
+    assert audit["verdict"] == "PROCEED", audit["errors"]
+    assert "_world_verts" not in audit["objects"][0]
+    rcpt = bambu_cad_preview.inspect_cad(
+        out, render_png=False, receipt_path=tmp_path / "diag_rcpt.json", profile="simple-block"
+    )
+    assert not any(f["rule"] == "bed_exclude_zone" for f in rcpt["findings"])
+
+
+def test_greptile_explicit_bambu_studio_override_is_authoritative(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    valid_bin = tmp_path / "real-bambu-studio"
+    valid_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    valid_bin.chmod(valid_bin.stat().st_mode | stat.S_IXUSR)
+    monkeypatch.setenv("BAMBU_STUDIO_BIN", str(valid_bin))
+
+    missing = str(tmp_path / "missing-bambu-studio")
+    assert bambu_preflight.resolve_bambu_studio_bin(missing) is None
+    doc = bambu_preflight.run_doctor(studio_override=missing)
+    assert doc["core"]["bambu_studio"]["status"] == "missing"
+    assert doc["core"]["bambu_studio"]["path"] is None
+
+
+def test_greptile_viewer_recomputes_findings_when_receipt_printer_mismatches(tmp_path: Path) -> None:
+    big_stl = _box_stl(tmp_path / "big_200.stl", 200.0, 200.0, 10.0)
+    p2s_rcpt_path = tmp_path / "p2s_receipt.json"
+    p2s_rcpt = bambu_cad_preview.inspect_cad(
+        big_stl, render_png=False, receipt_path=p2s_rcpt_path, profile="simple-block", printer="p2s"
+    )
+    assert not any(f["rule"] == "build_volume" for f in p2s_rcpt["findings"])
+
+    # Opening with --printer a1_mini and the old P2S receipt must recompute and surface the 180mm build_volume failure
+    state = bambu_viewer.build_viewer_state(
+        big_stl, findings_path=p2s_rcpt_path, printer="a1_mini", nozzle_mm=0.4
+    )
+    assert any(f["rule"] == "build_volume" and f["severity"] == "fail" for f in state["findings"])

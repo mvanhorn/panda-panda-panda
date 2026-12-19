@@ -372,7 +372,7 @@ def _extract_object_bboxes_from_3mf(zf: zipfile.ZipFile) -> Tuple[List[Dict[str,
     archive_names = set(zf.namelist())
 
     model_objects: Dict[Tuple[str, str], ET.Element] = {}
-    mesh_cache: Dict[Tuple[str, str], List[Tuple[float, float, float]]] = {}
+    mesh_cache: Dict[Tuple[str, str], Tuple[List[Tuple[float, float, float]], List[Tuple[int, int, int]]]] = {}
 
     def _load_model(model_path: str) -> None:
         key_prefix = model_path.lstrip("/")
@@ -388,8 +388,12 @@ def _extract_object_bboxes_from_3mf(zf: zipfile.ZipFile) -> Tuple[List[Dict[str,
                     (float(v.attrib["x"]), float(v.attrib["y"]), float(v.attrib["z"]))
                     for v in mesh_el.findall(f".//{ns_core}vertex")
                 ]
+                tris = [
+                    (int(t.attrib["v1"]), int(t.attrib["v2"]), int(t.attrib["v3"]))
+                    for t in mesh_el.findall(f".//{ns_core}triangle")
+                ]
                 if pts:
-                    mesh_cache[(key_prefix, oid)] = pts
+                    mesh_cache[(key_prefix, oid)] = (pts, tris)
 
     for name in sorted(archive_names):
         if name.endswith(".model"):
@@ -397,25 +401,29 @@ def _extract_object_bboxes_from_3mf(zf: zipfile.ZipFile) -> Tuple[List[Dict[str,
 
     unresolved: List[str] = []
 
-    def _collect_object_points(
+    def _collect_object_mesh(
         model_path: str,
         oid: str,
         visited: FrozenSet[Tuple[str, str]],
-    ) -> List[Tuple[float, float, float]]:
+    ) -> Tuple[List[Tuple[float, float, float]], List[Tuple[int, int, int]]]:
         norm_path = model_path.lstrip("/")
         key = (norm_path, oid)
         if key in visited:
             unresolved.append(f"Cyclic 3MF component reference at {norm_path}#{oid}")
-            return []
+            return [], []
         obj_el = model_objects.get(key)
         if obj_el is None:
             unresolved.append(f"Unresolved 3MF component reference {norm_path}#{oid}")
-            return []
+            return [], []
 
         pts: List[Tuple[float, float, float]] = []
+        faces: List[Tuple[int, int, int]] = []
         direct = mesh_cache.get(key)
         if direct:
-            pts.extend(direct)
+            d_pts, d_tris = direct
+            off = len(pts)
+            pts.extend(d_pts)
+            faces.extend((a + off, b + off, c + off) for a, b, c in d_tris)
 
         next_visited = visited | {key}
         comps_el = obj_el.find(f"{ns_core}components")
@@ -424,16 +432,18 @@ def _extract_object_bboxes_from_3mf(zf: zipfile.ZipFile) -> Tuple[List[Dict[str,
                 c_path = comp.attrib.get(f"{ns_prod}path") or comp.attrib.get("path") or norm_path
                 c_id = comp.attrib.get("objectid", "")
                 c_tf = comp.attrib.get("transform", "1 0 0 0 1 0 0 0 1 0 0 0")
-                sub_pts = _collect_object_points(c_path, c_id, next_visited)
+                sub_pts, sub_faces = _collect_object_mesh(c_path, c_id, next_visited)
                 if sub_pts:
+                    off = len(pts)
                     pts.extend(_apply_affine_3x4(sub_pts, c_tf))
-        return pts
+                    faces.extend((a + off, b + off, c + off) for a, b, c in sub_faces)
+        return pts, faces
 
     bboxes: List[Dict[str, Any]] = []
     for item in root_xml.findall(f".//{ns_core}build/{ns_core}item"):
         oid = item.attrib.get("objectid", "")
         item_tf = item.attrib.get("transform", "1 0 0 0 1 0 0 0 1 0 0 0")
-        pts = _collect_object_points("3D/3dmodel.model", oid, frozenset())
+        pts, faces = _collect_object_mesh("3D/3dmodel.model", oid, frozenset())
         if not pts:
             unresolved.append(f"Build item objectid={oid} resolved to zero vertices")
             continue
@@ -450,6 +460,8 @@ def _extract_object_bboxes_from_3mf(zf: zipfile.ZipFile) -> Tuple[List[Dict[str,
                 "y_max": round(max(ys), 2),
                 "z_min": round(min(zs), 2),
                 "z_max": round(max(zs), 2),
+                "_world_verts": world,
+                "_faces": faces,
             }
         )
     return bboxes, unresolved
@@ -1008,10 +1020,15 @@ def audit_3mf(
                 continue
             for zx0, zy0, zx1, zy1 in profile.bed_exclude_zones:
                 if _overlaps_exclude_zone(b, (zx0, zy0, zx1, zy1)):
-                    errors.append(
-                        f"Object id={b['object_id']} overlaps {profile.name} bed exclusion zone "
-                        f"(X=[{zx0:g}..{zx1:g}], Y=[{zy0:g}..{zy1:g}] filament cutter keepout): {span}"
-                    )
+                    world_verts = b.get("_world_verts") or []
+                    mesh_faces = b.get("_faces") or []
+                    if not mesh_faces or bambu_cad_preview.mesh_overlaps_xy_zone(
+                        world_verts, mesh_faces, (zx0, zy0, zx1, zy1)
+                    ):
+                        errors.append(
+                            f"Object id={b['object_id']} overlaps {profile.name} bed exclusion zone "
+                            f"(X=[{zx0:g}..{zx1:g}], Y=[{zy0:g}..{zy1:g}] filament cutter keepout): {span}"
+                        )
             if not profile.is_multi_nozzle:
                 continue
             if pinned_reach is not None:
@@ -1124,7 +1141,7 @@ def audit_3mf(
         "min_gap_mm": min_gap_mm,
         "prime_tower_bbox": prime_tower_bbox,
         "prime_tower_estimate": {"filaments_per_layer": tower_filaments, "bbox": grown_tower} if grown_tower else None,
-        "objects": bboxes,
+        "objects": [{k: v for k, v in b.items() if not k.startswith("_")} for b in bboxes],
         "errors": errors,
         "warnings": warnings,
     }
