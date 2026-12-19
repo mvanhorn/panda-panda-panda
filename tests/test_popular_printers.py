@@ -427,3 +427,27 @@ def test_greptile_viewer_recomputes_findings_when_receipt_printer_mismatches(tmp
         big_stl, findings_path=p2s_rcpt_path, printer="a1_mini", nozzle_mm=0.4
     )
     assert any(f["rule"] == "build_volume" and f["severity"] == "fail" for f in state["findings"])
+
+
+def test_greptile_viewer_preserves_receipt_profile_and_settings_on_printer_override(tmp_path: Path) -> None:
+    char_stl = _box_stl(tmp_path / "mini_char_45.stl", 25.0, 25.0, 45.0)
+    p2s_rcpt_path = tmp_path / "char_p2s_receipt.json"
+    p2s_rcpt = bambu_cad_preview.inspect_cad(
+        char_stl,
+        render_png=False,
+        receipt_path=p2s_rcpt_path,
+        profile="detailed-character",
+        material="petg",
+        printer="p2s",
+        nozzle_mm=0.4,
+    )
+    assert any(f["rule"] == "character_scale" and f["severity"] == "fail" for f in p2s_rcpt["findings"])
+
+    # Overriding only --printer a1_mini must preserve detailed-character profile and petg material
+    state = bambu_viewer.build_viewer_state(
+        char_stl, findings_path=p2s_rcpt_path, printer="a1_mini"
+    )
+    assert state["material"] == "petg"
+    assert state["printer"] == "a1_mini"
+    assert any(f["rule"] == "character_scale" and f["severity"] == "fail" for f in state["findings"])
+

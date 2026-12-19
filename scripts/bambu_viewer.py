@@ -17,6 +17,7 @@ import sys
 import tempfile
 import threading
 import webbrowser
+from collections import Counter
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -554,18 +555,89 @@ class _ReusableTCPServer(socketserver.TCPServer):
     allow_reuse_address = True
 
 
+def _receipt_inspect_kwargs(
+    rcpt: Dict[str, Any],
+    *,
+    material: Optional[str],
+    printer: Optional[str],
+    nozzle_mm: Optional[float],
+) -> Dict[str, Any]:
+    """Build inspect_cad kwargs from a saved receipt while applying explicit target overrides."""
+    kwargs: Dict[str, Any] = {}
+    if isinstance(rcpt.get("profile"), str) and rcpt["profile"].strip():
+        kwargs["profile"] = rcpt["profile"].strip()
+
+    effective_material = (
+        material.strip().lower()
+        if isinstance(material, str) and material.strip()
+        else str(rcpt.get("material") or "pla").strip().lower()
+    )
+    kwargs["material"] = effective_material
+
+    effective_printer = printer if printer is not None else rcpt.get("printer")
+    if effective_printer is not None:
+        kwargs["printer"] = str(effective_printer)
+
+    rcpt_nozzle: Optional[float] = None
+    if rcpt.get("nozzle_mm") is not None:
+        try:
+            rcpt_nozzle = float(rcpt["nozzle_mm"])
+        except (TypeError, ValueError):
+            rcpt_nozzle = None
+    effective_nozzle = float(nozzle_mm) if nozzle_mm is not None else rcpt_nozzle
+    if effective_nozzle is not None:
+        kwargs["nozzle_mm"] = effective_nozzle
+
+    if rcpt.get("min_wall_mm") is not None:
+        try:
+            rcpt_min_wall = float(rcpt["min_wall_mm"])
+            is_custom_min_wall = rcpt_nozzle is None or abs(rcpt_min_wall - round(2.5 * rcpt_nozzle, 3)) > 1e-6
+            if nozzle_mm is None or is_custom_min_wall:
+                kwargs["min_wall_mm"] = rcpt_min_wall
+        except (TypeError, ValueError):
+            pass
+
+    if rcpt.get("overhang_limit_deg") is not None:
+        try:
+            kwargs["overhang_limit_deg"] = float(rcpt["overhang_limit_deg"])
+        except (TypeError, ValueError):
+            pass
+
+    hw_specs = rcpt.get("hardware_specs")
+    if isinstance(hw_specs, list):
+        hw_ids = [str(item["id"]).strip() for item in hw_specs if isinstance(item, dict) and item.get("id")]
+        if hw_ids:
+            kwargs["hardware"] = hw_ids
+
+    accepted_list = rcpt.get("accepted_findings")
+    if isinstance(accepted_list, list):
+        counts = Counter(
+            str(item["rule"]).strip()
+            for item in accepted_list
+            if isinstance(item, dict) and item.get("rule")
+        )
+        if counts:
+            kwargs["accepted"] = dict(counts)
+
+    return kwargs
+
+
 def build_viewer_state(
     model_path: Optional[Path],
     findings_path: Optional[Path] = None,
     script_path: Optional[Path] = None,
     fn_name: str = "build",
-    material: str = "pla",
+    material: Optional[str] = None,
     printer: Optional[str] = None,
     nozzle_mm: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Load scene + printability findings + optional parametric schema into server state."""
     tmp_dir: Optional[tempfile.TemporaryDirectory] = None
     params_schema: List[Dict[str, Any]] = []
+    effective_material = (material or "pla").strip().lower()
+    effective_printer = printer
+    effective_nozzle = nozzle_mm
+    inspect_defaults: Dict[str, Any] = {}
 
     try:
         if script_path is not None:
@@ -584,35 +656,49 @@ def build_viewer_state(
         mesh_buf = _pack_scene_buffers(scene)
 
         use_saved_receipt = False
+        loaded_rcpt: Optional[Dict[str, Any]] = None
         if findings_path is not None and findings_path.is_file():
-            rcpt = json.loads(findings_path.read_text(encoding="utf-8"))
+            loaded_rcpt = json.loads(findings_path.read_text(encoding="utf-8"))
             printer_ok = True
             if printer is not None:
                 want_printer = bambu_printers.get_printer(printer).key
-                printer_ok = str(rcpt.get("printer") or "").strip().lower() == want_printer
+                printer_ok = str(loaded_rcpt.get("printer") or "").strip().lower() == want_printer
             nozzle_ok = True
             if nozzle_mm is not None:
                 try:
-                    nozzle_ok = abs(float(rcpt.get("nozzle_mm")) - float(nozzle_mm)) < 1e-6
+                    nozzle_ok = abs(float(loaded_rcpt.get("nozzle_mm")) - float(nozzle_mm)) < 1e-6
                 except (TypeError, ValueError):
                     nozzle_ok = False
             material_ok = True
-            if rcpt.get("material") is not None and material != "pla":
-                material_ok = str(rcpt.get("material")).strip().lower() == material.lower()
+            if material is not None:
+                rcpt_mat = loaded_rcpt.get("material")
+                material_ok = rcpt_mat is not None and str(rcpt_mat).strip().lower() == material.strip().lower()
+            inspect_defaults = _receipt_inspect_kwargs(
+                loaded_rcpt,
+                material=material,
+                printer=printer,
+                nozzle_mm=nozzle_mm,
+            )
+            effective_material = str(inspect_defaults.get("material") or effective_material)
+            effective_printer = inspect_defaults.get("printer")
+            effective_nozzle = inspect_defaults.get("nozzle_mm")
             if printer_ok and nozzle_ok and material_ok:
-                findings = rcpt.get("findings") or []
+                findings = loaded_rcpt.get("findings") or []
                 use_saved_receipt = True
 
         if not use_saved_receipt:
             with tempfile.TemporaryDirectory(prefix="ppp_inspect_") as td:
-                inspect_kwargs: Dict[str, Any] = {
-                    "render_png": False,
-                    "receipt_path": Path(td) / "receipt.json",
-                    "material": material,
-                    "printer": printer,
-                }
-                if nozzle_mm is not None:
-                    inspect_kwargs["nozzle_mm"] = nozzle_mm
+                inspect_kwargs: Dict[str, Any] = dict(inspect_defaults)
+                inspect_kwargs.update(
+                    {
+                        "render_png": False,
+                        "receipt_path": Path(td) / "receipt.json",
+                        "material": effective_material,
+                        "printer": effective_printer,
+                    }
+                )
+                if effective_nozzle is not None:
+                    inspect_kwargs["nozzle_mm"] = effective_nozzle
                 rcpt = bambu_cad_preview.inspect_cad(model_path, **inspect_kwargs)
                 findings = rcpt.get("findings") or []
     except Exception:
@@ -625,9 +711,10 @@ def build_viewer_state(
         "model_path": model_path,
         "script_path": script_path,
         "fn_name": fn_name,
-        "material": material,
-        "printer": printer,
-        "nozzle_mm": nozzle_mm,
+        "material": effective_material,
+        "printer": effective_printer,
+        "nozzle_mm": effective_nozzle,
+        "_inspect_defaults": inspect_defaults,
         "params": params_schema,
         "mesh": mesh_buf,
         "findings": findings,
@@ -730,12 +817,15 @@ def make_viewer_server(state: Dict[str, Any], host: str = "127.0.0.1", port: int
                         return
                     scene = bambu_cad_preview._load_scene(out_stl)
                     mesh_buf = _pack_scene_buffers(scene)
-                    inspect_kwargs: Dict[str, Any] = {
-                        "render_png": False,
-                        "receipt_path": Path(td) / "receipt.json",
-                        "material": state["material"],
-                        "printer": state.get("printer"),
-                    }
+                    inspect_kwargs: Dict[str, Any] = dict(state.get("_inspect_defaults") or {})
+                    inspect_kwargs.update(
+                        {
+                            "render_png": False,
+                            "receipt_path": Path(td) / "receipt.json",
+                            "material": state["material"],
+                            "printer": state.get("printer"),
+                        }
+                    )
                     if state.get("nozzle_mm") is not None:
                         inspect_kwargs["nozzle_mm"] = state["nozzle_mm"]
                     rcpt = bambu_cad_preview.inspect_cad(out_stl, **inspect_kwargs)
@@ -758,7 +848,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_srv.add_argument(
         "--material",
         choices=("pla", "petg", "abs", "asa", "pc", "pp", "tpu", "tpu-ams", "pps-cf", "ppa-cf"),
-        default="pla",
+        default=None,
     )
     p_srv.add_argument("--printer", default=None, help="Target Bambu printer key (e.g. p2s, x1c, p1s, a1_mini, h2d).")
     p_srv.add_argument("--nozzle", type=float, default=None, help="Target nozzle diameter in mm (e.g. 0.2, 0.4, 0.6, 0.8).")
