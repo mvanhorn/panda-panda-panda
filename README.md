@@ -76,7 +76,13 @@ export PANDA_PRINTER=p1s   # p2s, x1c, x1e, p1s, p1p, a1, a1_mini, h2s, h2d, h2d
 python3 scripts/bambu_preflight.py doctor
 ```
 
-Expected output is `"verdict": "OK"` showing your detected Bambu Studio binary, optional `bambu` LAN CLI, and optional macOS `cua-driver`. See [Requirements](#requirements) if anything shows as missing.
+`doctor` checks three core binaries (`bambu_studio`, `bambu_cli`, and `cua_driver`). When all three are installed, it prints `"verdict": "OK"` and exits `0`. If one is missing on a partial setup, it prints `"verdict": "MISSING_CORE"` (exit code `1`) and lists what is missing in `missing_core`, and you can still use every part of the toolkit that does not depend on the missing binary:
+
+- `bambu_studio` is needed for headless CLI slicing (`bambu_slice_gate.py slice`).
+- `bambu_cli` is needed for live LAN printer status, AMS slot/humidity reads, and runway checks (`status`, `runway`, `--live`). Offline packing, auditing, CAD inspection, orientation scoring, and local inventory work without it.
+- `cua_driver` (macOS) is needed only for hands-free background sending inside Bambu Studio (`print`). Without it, open the verified `.3mf` or `.gcode.3mf` in Bambu Studio and click Send manually.
+
+See [Requirements](#requirements) for install links and optional CAD/media tools.
 
 ### 3. Try your first prompt
 
