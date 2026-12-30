@@ -245,7 +245,7 @@ The catalog gives starting dimensions. Measure the parts you received and test t
 | 6x3 and 8x3 mm disc magnets | <img src="assets/hardware/1-magnets.jpg" alt="Magnet pockets on the back of a fridge slider" width="420" /> | Use a 6.2 or 8.2 mm diameter pocket, 3.15 mm deep. For embedded magnets, leave a 0.60 mm cover and set `--pause-z` to the cavity's top in the model. Open pockets need no pause. |
 | 25 mm NTAG215 NFC stickers | <img src="assets/hardware/2-nfc-tags.jpg" alt="Phone scanning a tag inside a figure base" width="420" /> | A 26 mm pocket, 0.8 mm deep, fits the example sticker. Test the phone shortcut before sealing the tag inside the base. |
 | 608-2RS bearings | <img src="assets/hardware/3-bearings-608.jpg" alt="Bearings and a printed spinner" width="420" /> | Try a 22.15 mm bore and a 7.85 mm axle pin for a spinner or turntable. |
-| USB LED pucks | <img src="assets/hardware/4-led-pucks.jpg" alt="USB light and a backlit dog portrait" width="420" /> | The example nightlight uses a 60.2 mm socket and a 6.5 mm cord notch. Check the puck diameter and cable exit first. |
+| USB LED pucks | <img src="assets/hardware/4-led-pucks.jpg" alt="USB light and a backlit dog portrait" width="420" /> | Use a 60.4 mm socket and an open-top drop-in cord channel (`>= 7.4 mm` wide, `cad_lib.led_lamp_kit_001_well`) so a wired USB plug + inline switch never have to thread through a closed tunnel. |
 | Motors and springs | <img src="assets/hardware/5-windup-springs.jpg" alt="Wind-up kart and a dog bobblehead" width="420" /> | Measure the motor housing and axle position before designing a car. For a bobblehead with a 25.4 mm spring base, try a 26 mm socket. |
 
 ```bash

@@ -42,6 +42,8 @@ MATERIAL_SHRINK_FACTOR: Dict[str, float] = {
     "pla": 1.0,
     "pla-matte": 1.0,
     "pla-silk": 1.0,
+    "pla-glow": 1.0,
+    "pla-translucent": 1.0,
     "pla-cf": 0.85,
     "petg-hf": 1.0,
     "petg": 1.0,
@@ -78,6 +80,10 @@ RULE_LABELS: Dict[str, str] = {
     "collision": "parts overlap",
     "clearance": "too close",
     "occlusion": "blocks view",
+    "cord_tunnel": "closed cord tunnel",
+    "translucent_occlusion": "frosted shell hides subject",
+    "tiny_loose_part": "tiny loose part",
+    "fragile_swap_band": "color swaps on thin limb",
 }
 
 PAINT_CODE_TO_SLOT = {code: slot for slot, code in bambu_printers.SLOT_TO_PAINT_CODE.items()}
@@ -1258,6 +1264,452 @@ def _check_warp_and_stability(
     return findings
 
 
+def is_tiny_loose_part(size_mm: Sequence[float]) -> bool:
+    """Orientation-independent check for tiny standalone printed pegs/dowels easily lost in support scraps."""
+    if len(size_mm) < 3:
+        return False
+    dims = sorted(float(v) for v in size_mm[:3])
+    return dims[0] > 0.0 and dims[0] <= 8.0 and dims[1] <= 8.0 and dims[2] <= 12.0
+
+
+def _mesh_signed_volume(
+    verts: Sequence[Tuple[float, float, float]],
+    faces: Sequence[Tuple[int, int, int]],
+) -> float:
+    """Exact pure-stdlib signed volume of a closed triangle mesh in mm^3."""
+    vol6 = 0.0
+    for a, b, c in faces:
+        x0, y0, z0 = verts[a]
+        x1, y1, z1 = verts[b]
+        x2, y2, z2 = verts[c]
+        vol6 += x0 * (y1 * z2 - z1 * y2) - y0 * (x1 * z2 - z1 * x2) + z0 * (x1 * y2 - y1 * x2)
+    return vol6 / 6.0
+
+
+def _slice_outer_loops_at_z(
+    verts: Sequence[Tuple[float, float, float]],
+    faces: Sequence[Tuple[int, int, int]],
+    normals: Sequence[Tuple[float, float, float]],
+    z_cut: float,
+) -> List[Dict[str, float]]:
+    """Slice a triangle mesh at Z=z_cut and return closed solid outer XY contour loops (excluding internal bores)."""
+    segs: List[Tuple[Tuple[float, float], Tuple[float, float], Tuple[float, float]]] = []
+    for fi, (a, b, c) in enumerate(faces):
+        va, vb, vc = verts[a], verts[b], verts[c]
+        zmin = min(va[2], vb[2], vc[2])
+        zmax = max(va[2], vb[2], vc[2])
+        if not (zmin < z_cut < zmax):
+            continue
+        pts: List[Tuple[float, float]] = []
+        for p, q in ((va, vb), (vb, vc), (vc, va)):
+            if (p[2] < z_cut <= q[2]) or (q[2] < z_cut <= p[2]):
+                dz = q[2] - p[2]
+                if abs(dz) > 1e-12:
+                    t = (z_cut - p[2]) / dz
+                    pts.append((p[0] + t * (q[0] - p[0]), p[1] + t * (q[1] - p[1])))
+        if len(pts) >= 2:
+            nx, ny, _ = normals[fi]
+            segs.append((pts[0], pts[1], (nx, ny)))
+
+    if not segs:
+        return []
+
+    node_adj: Dict[Tuple[int, int], List[Tuple[Tuple[int, int], int]]] = defaultdict(list)
+    node_xy: Dict[Tuple[int, int], Tuple[float, float]] = {}
+    for seg_idx, (p, q, _) in enumerate(segs):
+        kp = (int(round(p[0] * 100)), int(round(p[1] * 100)))
+        kq = (int(round(q[0] * 100)), int(round(q[1] * 100)))
+        if kp == kq:
+            continue
+        node_xy[kp] = p
+        node_xy[kq] = q
+        node_adj[kp].append((kq, seg_idx))
+        node_adj[kq].append((kp, seg_idx))
+
+    seen: set = set()
+    outer_loops: List[Dict[str, float]] = []
+    for nk in node_adj:
+        if nk in seen:
+            continue
+        q = deque([nk])
+        seen.add(nk)
+        nodes_in_comp: List[Tuple[int, int]] = []
+        xs: List[float] = []
+        ys: List[float] = []
+        loop_segs: set = set()
+        while q:
+            u = q.popleft()
+            nodes_in_comp.append(u)
+            ux, uy = node_xy[u]
+            xs.append(ux)
+            ys.append(uy)
+            for nb, seg_idx in node_adj[u]:
+                loop_segs.add(seg_idx)
+                if nb not in seen:
+                    seen.add(nb)
+                    q.append(nb)
+        if len(nodes_in_comp) < 3 or any(len(node_adj[u]) < 2 for u in nodes_in_comp):
+            continue
+        dx = max(xs) - min(xs)
+        dy = max(ys) - min(ys)
+        dia = max(dx, dy)
+        if dia <= 0.4 or min(dx, dy) <= 0.3:
+            continue
+        cx = (min(xs) + max(xs)) * 0.5
+        cy = (min(ys) + max(ys)) * 0.5
+        radial_dot = 0.0
+        for seg_idx in loop_segs:
+            p, q_pt, (nx, ny) = segs[seg_idx]
+            mx = 0.5 * (p[0] + q_pt[0])
+            my = 0.5 * (p[1] + q_pt[1])
+            radial_dot += nx * (mx - cx) + ny * (my - cy)
+        if radial_dot > 0.0:
+            outer_loops.append({"cx": cx, "cy": cy, "dx": dx, "dy": dy, "dia": dia})
+    return outer_loops
+
+
+def _check_closed_cord_tunnel(
+    verts: Sequence[Tuple[float, float, float]],
+    faces: Sequence[Tuple[int, int, int]],
+    omin: Sequence[float],
+    omax: Sequence[float],
+    object_name: str,
+) -> List[Finding]:
+    """Detect closed-roof radial USB cord tunnels on LED puck lamp bases."""
+    sx = float(omax[0] - omin[0])
+    sy = float(omax[1] - omin[1])
+    sz = float(omax[2] - omin[2])
+    if sx < 62.0 or sy < 62.0 or sz < 8.0 or not faces:
+        return []
+
+    cx = 0.5 * (float(omin[0]) + float(omax[0]))
+    cy = 0.5 * (float(omin[1]) + float(omax[1]))
+    r_outer = 0.5 * min(sx, sy)
+    z_bed = float(omin[2])
+
+    cell_size = 4.0
+    grid: Dict[Tuple[int, int], List[int]] = defaultdict(list)
+    tri_data: List[Tuple[Tuple[float, float, float], Tuple[float, float, float], Tuple[float, float, float]]] = []
+    for a, b, c in faces:
+        v0, v1, v2 = verts[a], verts[b], verts[c]
+        area2_xy = (v1[0] - v0[0]) * (v2[1] - v0[1]) - (v2[0] - v0[0]) * (v1[1] - v0[1])
+        if abs(area2_xy) < 1e-6:
+            continue
+        t_idx = len(tri_data)
+        tri_data.append((v0, v1, v2))
+        gx0 = int(math.floor(min(v0[0], v1[0], v2[0]) / cell_size))
+        gx1 = int(math.floor(max(v0[0], v1[0], v2[0]) / cell_size))
+        gy0 = int(math.floor(min(v0[1], v1[1], v2[1]) / cell_size))
+        gy1 = int(math.floor(max(v0[1], v1[1], v2[1]) / cell_size))
+        for gx in range(gx0, gx1 + 1):
+            for gy in range(gy0, gy1 + 1):
+                grid[(gx, gy)].append(t_idx)
+
+    if not tri_data:
+        return []
+
+    def column_z_hits(px: float, py: float) -> List[float]:
+        cand = grid.get((int(math.floor(px / cell_size)), int(math.floor(py / cell_size))))
+        if not cand:
+            return []
+        hits: List[float] = []
+        for ti in cand:
+            v0, v1, v2 = tri_data[ti]
+            if px < min(v0[0], v1[0], v2[0]) - 1e-7 or px > max(v0[0], v1[0], v2[0]) + 1e-7:
+                continue
+            if py < min(v0[1], v1[1], v2[1]) - 1e-7 or py > max(v0[1], v1[1], v2[1]) + 1e-7:
+                continue
+            d00 = (v1[0] - v0[0]) * (v2[1] - v0[1]) - (v2[0] - v0[0]) * (v1[1] - v0[1])
+            if abs(d00) < 1e-10:
+                continue
+            u = ((v1[0] - px) * (v2[1] - py) - (v2[0] - px) * (v1[1] - py)) / d00
+            v = ((v2[0] - px) * (v0[1] - py) - (v0[0] - px) * (v2[1] - py)) / d00
+            w = 1.0 - u - v
+            if u >= -1e-6 and v >= -1e-6 and w >= -1e-6:
+                hits.append(u * v0[2] + v * v1[2] + w * v2[2])
+        if not hits:
+            return []
+        hits.sort()
+        dedup: List[float] = [hits[0]]
+        for hz in hits[1:]:
+            if hz - dedup[-1] > 0.02:
+                dedup.append(hz)
+        return dedup
+
+    center_open_z: List[float] = []
+    for rx, ry in ((0.0, 0.0), (10.0, 0.0), (-10.0, 0.0), (0.0, 10.0), (0.0, -10.0)):
+        zh = column_z_hits(cx + rx, cy + ry)
+        if len(zh) == 2 and zh[0] <= z_bed + 0.5 and zh[1] < float(omax[2]) - 4.0:
+            center_open_z.append(zh[1])
+    if len(center_open_z) < 4:
+        return []
+    well_floor_z = sum(center_open_z) / len(center_open_z)
+
+    n_angles = max(180, int(math.ceil((2.0 * math.pi * r_outer) / 1.5)))
+    # March dynamically in fixed 1.5 mm radial steps from inside the puck well out past the outer wall
+    # so large-diameter bases (100-150+ mm) are sampled just as finely as compact 78 mm bases, and require
+    # an uninterrupted open_well -> roofed_tunnel -> exterior path (rejecting both blind interior recesses
+    # and blind exterior dimples).
+    r_start = min(20.0, r_outer * 0.45)
+    r_end = r_outer + 2.5
+    n_rad_steps = max(10, int(math.ceil((r_end - r_start) / 1.5)))
+    radial_dists = [r_start + (r_end - r_start) * (i / float(n_rad_steps)) for i in range(n_rad_steps + 1)]
+    tunnel_angles: List[Tuple[int, float, float, float]] = []
+
+    for ai in range(n_angles):
+        ang = (2.0 * math.pi * ai) / n_angles
+        ca, sa = math.cos(ang), math.sin(ang)
+        # States: "init" -> "well" -> "tunnel" -> "exterior" (any solid_wall after "well" aborts!)
+        state = "init"
+        connected_roofed = 0
+        max_roof = 0.0
+        sample_gap = 0.0
+        sample_r = 0.0
+        for rr in radial_dists:
+            zh = column_z_hits(cx + rr * ca, cy + rr * sa)
+            if not zh:
+                if state == "tunnel":
+                    state = "exterior"
+                    break
+                continue
+            is_open_well = len(zh) == 2 and zh[0] <= z_bed + 0.5 and zh[1] <= well_floor_z + 1.5
+            is_roofed = False
+            roof_h = 0.0
+            gap_h = 0.0
+            if len(zh) >= 4 and zh[0] <= z_bed + 0.5:
+                floor_h = zh[1] - zh[0]
+                gap_h = zh[2] - zh[1]
+                roof_h = zh[3] - zh[2]
+                if (
+                    floor_h >= 0.8
+                    and 2.5 <= gap_h <= 18.0
+                    and roof_h >= 0.08
+                    and zh[1] <= well_floor_z + 2.5
+                ):
+                    is_roofed = True
+
+            if is_open_well:
+                if state in ("init", "well"):
+                    state = "well"
+                elif state == "tunnel":
+                    # Re-entered an open region before reaching the exterior; keep tracking tunnel
+                    pass
+            elif is_roofed:
+                if state in ("well", "tunnel"):
+                    state = "tunnel"
+                    connected_roofed += 1
+                    if roof_h > max_roof:
+                        max_roof = roof_h
+                        sample_gap = gap_h
+                        sample_r = rr
+            else:
+                # Solid wall station: breaks connectivity both before entering a tunnel (blind exterior
+                # dimple) AND after a roofed section (blind interior recess that never exits the shell).
+                if state in ("well", "tunnel"):
+                    state = "blocked"
+                    break
+        if state == "exterior" and connected_roofed >= 2:
+            tunnel_angles.append((ai, max_roof, sample_gap, sample_r))
+
+    if not tunnel_angles:
+        return []
+
+    hit_map = {ai: (mr, gp, sr) for ai, mr, gp, sr in tunnel_angles}
+    visited_a: set = set()
+    for ai, _, _, _ in tunnel_angles:
+        if ai in visited_a:
+            continue
+        run = [ai]
+        visited_a.add(ai)
+        cur = (ai + 1) % n_angles
+        while cur in hit_map and cur not in visited_a:
+            visited_a.add(cur)
+            run.append(cur)
+            cur = (cur + 1) % n_angles
+        cur = (ai - 1) % n_angles
+        while cur in hit_map and cur not in visited_a:
+            visited_a.add(cur)
+            run.insert(0, cur)
+            cur = (cur - 1) % n_angles
+
+        span_deg = len(run) * (360.0 / n_angles)
+        if 2.0 <= span_deg <= 35.0:
+            best_roof = max(hit_map[k][0] for k in run)
+            best_gap = max(hit_map[k][1] for k in run)
+            best_r = max(hit_map[k][2] for k in run)
+            mid_ang_deg = round((run[len(run) // 2] * 360.0) / n_angles, 1)
+            approx_w = round(math.radians(span_deg) * best_r, 1)
+            return [
+                Finding(
+                    rule="cord_tunnel",
+                    severity="fail",
+                    message=(
+                        f"Object {object_name} has a closed-roof radial cord tunnel at {mid_ang_deg} deg "
+                        f"(~{approx_w}mm wide x {best_gap:.1f}mm tall under a {best_roof:.2f}mm roof). "
+                        "LED Lamp Kit 001 has a permanently attached USB-A plug and inline switch box that cannot "
+                        "thread a closed tunnel; cut an open-top drop-in cord slot (cad_lib.led_lamp_kit_001_well)."
+                    ),
+                    plain=(
+                        f"rear cord slot is roofed over ({best_roof:.1f}mm solid rim above it), which blocks "
+                        "the permanently attached USB plug and inline switch; cut it open through the top"
+                    ),
+                    value=round(best_roof, 2),
+                    object_name=object_name,
+                )
+            ]
+    return []
+
+
+def _check_fragile_swap_band(
+    obj: Dict[str, Any],
+    object_name: str,
+    profile: str,
+) -> List[Finding]:
+    """Warn when a tiny secondary-color accent overlaps thin cantilevered limbs on the same Z band."""
+    if profile == "hueforge":
+        return []
+    parts = obj.get("parts") or []
+    if len(parts) < 2:
+        return []
+
+    by_slot_tris: Dict[int, Tuple[List[Tuple[float, float, float]], List[Tuple[int, int, int]]]] = {}
+    slot_vols: Dict[int, float] = defaultdict(float)
+    slot_intervals: Dict[int, List[Tuple[float, float]]] = defaultdict(list)
+
+    for part in parts:
+        if part.get("has_paint"):
+            continue
+        verts = part.get("verts") or []
+        faces = part.get("faces") or []
+        tri_slots = part.get("tri_slots") or []
+        if not verts or not faces or not tri_slots:
+            continue
+        unique_slots = set(tri_slots)
+        if len(unique_slots) != 1:
+            continue
+        slot = next(iter(unique_slots))
+        vol = abs(_mesh_signed_volume(verts, faces))
+        if vol <= 1e-3:
+            continue
+        slot_vols[slot] += vol
+        # Split disconnected shells inside a single part mesh before recording Z ranges so one
+        # combined STL containing e.g. bottom + top accents does not synthesize an empty middle band.
+        wverts, wfaces = _weld_vertices(verts, faces, decimals=4)
+        v_adj: Dict[int, List[int]] = defaultdict(list)
+        for a, b, c in wfaces:
+            v_adj[a].append(b)
+            v_adj[a].append(c)
+            v_adj[b].append(a)
+            v_adj[b].append(c)
+            v_adj[c].append(a)
+            v_adj[c].append(b)
+        seen_v: set = set()
+        comp_recorded = False
+        for start_v in v_adj:
+            if start_v in seen_v:
+                continue
+            q_v = deque([start_v])
+            seen_v.add(start_v)
+            cz0 = wverts[start_v][2]
+            cz1 = cz0
+            while q_v:
+                u = q_v.popleft()
+                uz = wverts[u][2]
+                if uz < cz0:
+                    cz0 = uz
+                if uz > cz1:
+                    cz1 = uz
+                for nb in v_adj[u]:
+                    if nb not in seen_v:
+                        seen_v.add(nb)
+                        q_v.append(nb)
+            slot_intervals[slot].append((cz0, cz1))
+            comp_recorded = True
+        if not comp_recorded:
+            zs = [v[2] for v in verts]
+            slot_intervals[slot].append((min(zs), max(zs)))
+        if slot not in by_slot_tris:
+            by_slot_tris[slot] = (list(verts), list(faces))
+        else:
+            ev, ef = by_slot_tris[slot]
+            off = len(ev)
+            ev.extend(verts)
+            ef.extend((a + off, b + off, c + off) for a, b, c in faces)
+
+    if len(slot_vols) < 2:
+        return []
+
+    total_vol = sum(slot_vols.values())
+    if total_vol <= 1e-3:
+        return []
+    main_slot = max(slot_vols, key=lambda s: slot_vols[s])
+    main_verts, main_faces = by_slot_tris[main_slot]
+    main_z0 = min(iv[0] for iv in slot_intervals[main_slot])
+    main_z1 = max(iv[1] for iv in slot_intervals[main_slot])
+    main_normals, _, _, _ = _face_geom(main_verts, main_faces)
+
+    findings: List[Finding] = []
+    for slot, vol in sorted(slot_vols.items()):
+        if slot == main_slot:
+            continue
+        frac = vol / total_vol
+        if frac >= 0.05 or vol >= 2500.0:
+            continue
+        # Merge only overlapping/adjacent Z intervals for this accent slot so disjoint
+        # bottom + top accents do not synthesize a fake swap band in the empty middle!
+        raw_ivs = sorted(slot_intervals[slot])
+        merged_ivs: List[Tuple[float, float]] = []
+        for iz0, iz1 in raw_ivs:
+            if merged_ivs and iz0 <= merged_ivs[-1][1] + 0.4:
+                merged_ivs[-1] = (merged_ivs[-1][0], max(merged_ivs[-1][1], iz1))
+            else:
+                merged_ivs.append((iz0, iz1))
+
+        thin_limb_dia: Optional[float] = None
+        thin_limb_z: Optional[float] = None
+        matched_band: Optional[Tuple[float, float]] = None
+        for az0, az1 in merged_ivs:
+            ov0 = max(main_z0, az0)
+            ov1 = min(main_z1, az1)
+            if ov1 - ov0 < 0.8:
+                continue
+            for frac_z in (0.25, 0.50, 0.75):
+                zc = ov0 + frac_z * (ov1 - ov0)
+                loops = _slice_outer_loops_at_z(main_verts, main_faces, main_normals, zc)
+                if len(loops) < 2:
+                    continue
+                loops_sorted = sorted(loops, key=lambda lp: lp["dia"], reverse=True)
+                secondary = [lp for lp in loops_sorted[1:] if 0.8 <= lp["dia"] <= 6.0]
+                if secondary:
+                    smallest = min(secondary, key=lambda lp: lp["dia"])
+                    if thin_limb_dia is None or smallest["dia"] < thin_limb_dia:
+                        thin_limb_dia = smallest["dia"]
+                        thin_limb_z = zc
+                        matched_band = (ov0, ov1)
+        if thin_limb_dia is not None and thin_limb_z is not None and matched_band is not None:
+            ov0, ov1 = matched_band
+            findings.append(
+                Finding(
+                    rule="fragile_swap_band",
+                    severity="warn",
+                    message=(
+                        f"Object {object_name} runs inline AMS color swaps for a tiny accent "
+                        f"(slot {slot}, {vol:.0f}mm^3 = {frac * 100:.1f}% of volume) across Z=[{ov0:.1f}..{ov1:.1f}]mm "
+                        f"where main body (slot {main_slot}) has a thin {thin_limb_dia:.1f}mm limb section (at Z={thin_limb_z:.1f}mm). "
+                        "Swap-risk warning: repeated cooling pauses across thin arms/fingers weaken layer bonds and inflate prime-tower waste; "
+                        "consider printing the tiny accent as a separate snap-in/glue-in piece."
+                    ),
+                    plain=(
+                        f"tiny color accent forces swaps across a thin {thin_limb_dia:.1f}mm limb; "
+                        "consider a separate snap-in accent piece for stronger arms and faster monochrome printing"
+                    ),
+                    value=round(thin_limb_dia, 2),
+                    object_name=object_name,
+                )
+            )
+    return findings
+
+
 def _check_skinny_pins(
     verts: Sequence[Tuple[float, float, float]],
     faces: Sequence[Tuple[int, int, int]],
@@ -1451,6 +1903,7 @@ def _load_3mf_scene(path: Path, apply_build_transform: bool = True) -> Dict[str,
     while build-plate <item transform=...> offsets are stripped so assemble-check can apply explicit assembly poses.
     """
     palette: Dict[int, Tuple[int, int, int]] = dict(DEFAULT_SLOT_RGB)
+    slot_settings_ids: Dict[int, str] = {}
     object_extruders: Dict[str, int] = {}
     part_extruders: Dict[Tuple[str, str], int] = {}
     object_names: Dict[str, str] = {}
@@ -1463,6 +1916,17 @@ def _load_3mf_scene(path: Path, apply_build_transform: bool = True) -> Dict[str,
                 colors = proj.get("filament_colour") or []
                 for idx, hex_color in enumerate(colors, start=1):
                     palette[idx] = _hex_to_rgb(hex_color, DEFAULT_SLOT_RGB.get(idx, (180, 180, 180)))
+                raw_fsids = proj.get("filament_settings_id") or []
+                n_fil = len(colors) or len(raw_fsids)
+                if isinstance(raw_fsids, list) and raw_fsids and n_fil > 0:
+                    if len(raw_fsids) == 1:
+                        shared = str(raw_fsids[0] or "").strip()
+                        for idx in range(1, n_fil + 1):
+                            slot_settings_ids[idx] = shared
+                    elif len(raw_fsids) >= n_fil and len(raw_fsids) % n_fil == 0:
+                        stride = len(raw_fsids) // n_fil
+                        for idx in range(1, n_fil + 1):
+                            slot_settings_ids[idx] = str(raw_fsids[(idx - 1) * stride] or "").strip()
             except Exception:
                 pass
 
@@ -1600,6 +2064,7 @@ def _load_3mf_scene(path: Path, apply_build_transform: bool = True) -> Dict[str,
                         "build_index": build_idx,
                         "name": object_names.get(oid, f"object_{oid}"),
                         "parts": parts,
+                        "slot_settings_ids": dict(slot_settings_ids),
                     }
                 )
             else:
@@ -2256,6 +2721,7 @@ def _resolve_hardware_height_cap(
                 if cad_spec.get("max_shell_weight_g") is not None
                 else None,
                 "recommended_profile": cad_spec.get("recommended_profile"),
+                "forbid_closed_cord_tunnel": bool(cad_spec.get("forbid_closed_cord_tunnel", False)),
             }
         )
     return (min(caps) if caps else None), resolved
@@ -2519,6 +2985,24 @@ def inspect_cad(
             _check_warp_and_stability(merged_verts, merged_faces, normals, areas, centroids, omin[2], z_max, material, obj_name)
         )
         raw_findings.extend(_check_skinny_pins(merged_verts, merged_faces, normals, omin[2], z_max, obj_name))
+        if any(h.get("forbid_closed_cord_tunnel") for h in hw_specs):
+            raw_findings.extend(_check_closed_cord_tunnel(merged_verts, merged_faces, omin, omax, obj_name))
+        if len(scene["objects"]) >= 2 and is_tiny_loose_part(size):
+            raw_findings.append(
+                Finding(
+                    rule="tiny_loose_part",
+                    severity="warn",
+                    message=(
+                        f"Object {obj_name} is a tiny loose part ({size[0]}x{size[1]}x{size[2]}mm) on a multi-object plate; "
+                        "small printed pegs/dowels are easily swept out with tree-support scraps. Prefer integrated alignment "
+                        "bosses/lips on one mating half, or highlight this part in the post-print keep checklist."
+                    ),
+                    plain=f"tiny loose part ({size[0]:.1f}x{size[1]:.1f}x{size[2]:.1f}mm) is easy to lose in support scraps",
+                    value=max(size),
+                    object_name=obj_name,
+                )
+            )
+        raw_findings.extend(_check_fragile_swap_band(obj, obj_name, profile))
 
         obj_reports.append(
             {
@@ -3394,6 +3878,67 @@ def assemble_check(
                 }
             )
         bmin, bmax = _mesh_bbox(merged_verts)
+        slot_fsids = src_obj.get("slot_settings_ids") or {}
+        inst_slots = sorted({s for part in posed_parts for s in (part.get("tri_slots") or [])})
+        inferred_fsids = [slot_fsids.get(s, "") for s in inst_slots if slot_fsids.get(s)]
+        explicit_translucent = bool(entry.get("translucent")) or (
+            "translucent" in str(entry.get("material") or "").lower()
+        )
+        # Measure translucent volume fraction across parts (and per-triangle area fraction for painted
+        # parts) so a tiny painted translucent accent on an opaque hero never marks the hero translucent.
+        total_part_vol = 0.0
+        translucent_part_vol = 0.0
+        translucent_verts: List[Tuple[float, float, float]] = []
+        translucent_faces: List[Tuple[int, int, int]] = []
+        for part in posed_parts:
+            pv = part["verts"]
+            pf = part["faces"]
+            tri_slots = part.get("tri_slots") or []
+            p_slots = set(tri_slots)
+            p_vol = abs(_mesh_signed_volume(pv, pf))
+            if p_vol <= 1e-6:
+                p_vol = float(len(pf))
+            total_part_vol += p_vol
+            if explicit_translucent:
+                translucent_part_vol += p_vol
+                toff = len(translucent_verts)
+                translucent_verts.extend(pv)
+                translucent_faces.extend((a + toff, b + toff, c + toff) for a, b, c in pf)
+            elif len(p_slots) <= 1:
+                p_is_trans = any("translucent" in str(slot_fsids.get(s, "")).lower() for s in p_slots)
+                if p_is_trans:
+                    translucent_part_vol += p_vol
+                    toff = len(translucent_verts)
+                    translucent_verts.extend(pv)
+                    translucent_faces.extend((a + toff, b + toff, c + toff) for a, b, c in pf)
+            else:
+                # Multi-slot painted part: weight volume by translucent triangle surface-area fraction
+                # and keep only translucent triangles for optical raycasting.
+                total_area = 0.0
+                trans_area = 0.0
+                part_trans_faces: List[Tuple[int, int, int]] = []
+                for fi, (a, b, c) in enumerate(pf):
+                    v0, v1, v2 = pv[a], pv[b], pv[c]
+                    e1x, e1y, e1z = v1[0] - v0[0], v1[1] - v0[1], v1[2] - v0[2]
+                    e2x, e2y, e2z = v2[0] - v0[0], v2[1] - v0[1], v2[2] - v0[2]
+                    cx_a = e1y * e2z - e1z * e2y
+                    cy_a = e1z * e2x - e1x * e2z
+                    cz_a = e1x * e2y - e1y * e2x
+                    area = 0.5 * math.sqrt(cx_a * cx_a + cy_a * cy_a + cz_a * cz_a)
+                    total_area += area
+                    slot = tri_slots[fi] if fi < len(tri_slots) else 1
+                    if "translucent" in str(slot_fsids.get(slot, "")).lower():
+                        trans_area += area
+                        part_trans_faces.append((a, b, c))
+                if total_area > 1e-9 and trans_area > 0.0:
+                    translucent_part_vol += p_vol * (trans_area / total_area)
+                if part_trans_faces:
+                    toff = len(translucent_verts)
+                    translucent_verts.extend(pv)
+                    translucent_faces.extend((a + toff, b + toff, c + toff) for a, b, c in part_trans_faces)
+        is_translucent = explicit_translucent or (
+            total_part_vol > 0.0 and (translucent_part_vol / total_part_vol) >= 0.50
+        )
         posed_instances.append(
             {
                 "instance_id": inst_id,
@@ -3401,6 +3946,10 @@ def assemble_check(
                 "object_id": str(src_obj["id"]),
                 "object_name": str(src_obj["name"]),
                 "role": str(entry.get("role") or "part"),
+                "translucent": is_translucent,
+                "translucent_verts": translucent_verts,
+                "translucent_faces": translucent_faces,
+                "filament_settings_ids": inferred_fsids,
                 "parts": posed_parts,
                 "verts": merged_verts,
                 "faces": merged_faces,
@@ -3511,6 +4060,125 @@ def assemble_check(
                 )
             )
 
+    # Optical diffuser check: FDM translucent shells scatter like frosted milk-glass and obscure suspended interior figures.
+    forbid_translucent = bool(poses_cfg.get("forbid_translucent_enclosure", False))
+    translucent_occlusions: List[Dict[str, Any]] = []
+    for shell in posed_instances:
+        if not shell.get("translucent_faces"):
+            continue
+        smin, smax = shell["bbox_min"], shell["bbox_max"]
+        shell_sx = smax[0] - smin[0]
+        shell_sy = smax[1] - smin[1]
+        shell_sz = smax[2] - smin[2]
+        if shell_sx < 25.0 or shell_sy < 25.0 or shell_sz < 20.0:
+            continue
+        shell_verts = shell["translucent_verts"]
+        shell_faces = shell["translucent_faces"]
+        for hero in posed_instances:
+            if hero["instance_id"] == shell["instance_id"] or hero.get("translucent"):
+                continue
+            hmin, hmax = hero["bbox_min"], hero["bbox_max"]
+            hcx = 0.5 * (hmin[0] + hmax[0])
+            hcy = 0.5 * (hmin[1] + hmax[1])
+            h_sz = hmax[2] - hmin[2]
+            if h_sz < 8.0:
+                continue
+            z_ov = min(smax[2], hmax[2]) - max(smin[2], hmin[2])
+            if not (smin[0] < hcx < smax[0] and smin[1] < hcy < smax[1] and z_ov >= 0.50 * h_sz):
+                continue
+            z_lo = hmin[2] + 0.20 * h_sz
+            z_hi = hmin[2] + 0.80 * h_sz
+            h_sx = max(hmax[0] - hmin[0], 1e-6)
+            x_lo = hmin[0] + 0.15 * h_sx
+            x_hi = hmax[0] - 0.15 * h_sx
+            # Sample hero front surface via +Y rays on a 5x3 grid so coarse/extruded meshes
+            # (with vertices only at top/bottom caps) are measured identically to dense meshes.
+            hero_verts = hero["verts"]
+            hero_faces = hero["faces"]
+            hero_tris = []
+            for a, b, c in hero_faces:
+                v0, v1, v2 = hero_verts[a], hero_verts[b], hero_verts[c]
+                if max(v0[0], v1[0], v2[0]) < x_lo - 0.5 or min(v0[0], v1[0], v2[0]) > x_hi + 0.5:
+                    continue
+                if max(v0[2], v1[2], v2[2]) < z_lo - 0.5 or min(v0[2], v1[2], v2[2]) > z_hi + 0.5:
+                    continue
+                hero_tris.append((v0, v1, v2))
+            samples: List[Tuple[float, float, float]] = []
+            y_ray_start = hmin[1] - 1.0
+            for xi in range(5):
+                px = x_lo + (x_hi - x_lo) * (xi / 4.0)
+                for zi in range(3):
+                    pz = z_lo + (z_hi - z_lo) * (zi / 2.0)
+                    nearest_h: Optional[float] = None
+                    for v0, v1, v2 in hero_tris:
+                        if px < min(v0[0], v1[0], v2[0]) - 1e-5 or px > max(v0[0], v1[0], v2[0]) + 1e-5:
+                            continue
+                        if pz < min(v0[2], v1[2], v2[2]) - 1e-5 or pz > max(v0[2], v1[2], v2[2]) + 1e-5:
+                            continue
+                        ht = _ray_hits_triangle(px, y_ray_start, pz, 0.0, 1.0, 0.0, v0, v1, v2)
+                        if ht is not None and ht > 0.0:
+                            if nearest_h is None or ht < nearest_h:
+                                nearest_h = ht
+                    if nearest_h is not None:
+                        samples.append((px, y_ray_start + nearest_h, pz))
+            if not samples:
+                continue
+            sx_lo = min(p[0] for p in samples) - 0.5
+            sx_hi = max(p[0] for p in samples) + 0.5
+            sz_lo = min(p[2] for p in samples) - 0.5
+            sz_hi = max(p[2] for p in samples) + 0.5
+            cand_tris = []
+            for a, b, c in shell_faces:
+                v0, v1, v2 = shell_verts[a], shell_verts[b], shell_verts[c]
+                if max(v0[0], v1[0], v2[0]) < sx_lo or min(v0[0], v1[0], v2[0]) > sx_hi:
+                    continue
+                if max(v0[2], v1[2], v2[2]) < sz_lo or min(v0[2], v1[2], v2[2]) > sz_hi:
+                    continue
+                cand_tris.append((v0, v1, v2))
+            ray_eps = 0.05
+            standoffs: List[float] = []
+            for px, py, pz in samples:
+                nearest: Optional[float] = None
+                for v0, v1, v2 in cand_tris:
+                    hit_t = _ray_hits_triangle(px, py - ray_eps, pz, 0.0, -1.0, 0.0, v0, v1, v2)
+                    if hit_t is not None and hit_t > 0.0:
+                        if nearest is None or hit_t < nearest:
+                            nearest = hit_t
+                if nearest is not None:
+                    actual_gap = nearest + ray_eps
+                    if actual_gap >= 4.0 - 1e-6:
+                        standoffs.append(actual_gap)
+            hit_pct = round(100.0 * len(standoffs) / len(samples), 1)
+            if len(standoffs) * 2 >= len(samples):
+                med_gap = round(sorted(standoffs)[len(standoffs) // 2], 1)
+                translucent_occlusions.append(
+                    {
+                        "shell_id": shell["instance_id"],
+                        "hero_id": hero["instance_id"],
+                        "obscured_pct": hit_pct,
+                        "median_standoff_mm": med_gap,
+                    }
+                )
+                findings.append(
+                    Finding(
+                        rule="translucent_occlusion",
+                        severity="fail" if forbid_translucent else "warn",
+                        message=(
+                            f"Translucent FDM shell {shell['instance_id']} sits ~{med_gap}mm in front of "
+                            f"{hero['instance_id']} across {hit_pct}% of front sightlines. "
+                            "FDM translucent PLA/PETG scatters like frosted milk-glass and turns suspended interior "
+                            "figures into blurry silhouettes; cut an open front viewing window, place detail in direct "
+                            "contact (<2mm), or use a real clear acrylic tube."
+                        ),
+                        plain=(
+                            f"frosted translucent shell {shell['instance_id']} sits {med_gap:.0f}mm in front of "
+                            f"{hero['instance_id']} and will blur it out; cut an open front window or use clear acrylic"
+                        ),
+                        value=med_gap,
+                        object_name=f"{shell['instance_id']}+{hero['instance_id']}",
+                    )
+                )
+
     # Assembled overall bounding box & hardware height budget
     all_mins = [inst["bbox_min"] for inst in posed_instances]
     all_maxs = [inst["bbox_max"] for inst in posed_instances]
@@ -3558,7 +4226,8 @@ def assemble_check(
         png_path_str = str(target_png.resolve()) if ok else None
         render_note = note
 
-    blockers = [f.message for f in findings]
+    blockers = [f.message for f in findings if f.severity == "fail"]
+    warnings = [f.message for f in findings if f.severity != "fail"]
     if inconclusive_pairs and not collisions and not clearance_violations and not occlusions and not (
         hw_max_height_mm is not None and asm_height > hw_max_height_mm + 1e-6
     ):
@@ -3586,10 +4255,12 @@ def assemble_check(
         "assembled_height_mm": asm_height,
         "verdict": verdict,
         "blockers": blockers,
+        "warnings": warnings,
         "collisions": collisions,
         "clearance_violations": clearance_violations,
         "inconclusive_pairs": inconclusive_pairs,
         "occlusions": occlusions,
+        "translucent_occlusions": translucent_occlusions,
         "pair_checks": pair_checks,
         "findings": [f.to_dict() for f in findings],
         "png_generated": png_generated,
@@ -3866,6 +4537,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     p_asm = sub.add_parser("assemble-check", help="Place .3mf objects at assembled poses, check collisions/occlusions/height, render assembly views, and emit SHA-256 receipt.")
     p_asm.add_argument("--input", required=True, help="Path to packed .3mf file.")
+    p_asm.add_argument("--extra-plate", action="append", default=[], help="Additional .3mf plate path to merge for multi-plate assembly verification (repeatable).")
     p_asm.add_argument("--poses", required=True, help="Path to assembly_poses.json mapping objects to assembled transforms.")
     p_asm.add_argument("--out-png", default=None, help="Explicit output path for assembled 4-view PNG.")
     p_asm.add_argument("--out-json", default=None, help="Explicit output path for assembly-check-receipt.json.")
@@ -3914,6 +4586,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 min_clearance_mm=args.min_clearance_mm,
                 hardware=args.hardware,
                 render_png=not args.no_render,
+                additional_plates=tuple(Path(p) for p in (args.extra_plate or [])),
             )
             print(json.dumps(result, indent=2))
             if args.fail_on_collision and result["verdict"] != "OK":

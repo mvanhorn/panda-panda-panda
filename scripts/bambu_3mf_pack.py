@@ -148,6 +148,7 @@ MATERIAL_PRESETS: Dict[str, Dict[str, Any]] = {
     },
     "pla-silk": {
         "filament_type": "PLA",
+        "filament_id": "GFA05",
         "settings_prefix": "Bambu PLA Silk",
         "nozzle_temperature": "230",
         "nozzle_temperature_initial_layer": "230",
@@ -167,6 +168,8 @@ MATERIAL_PRESETS: Dict[str, Dict[str, Any]] = {
     },
     "pla-cf": {
         "filament_type": "PLA-CF",
+        "filament_id": "GFA50",
+        "required_nozzle_HRC": "40",
         "settings_prefix": "Bambu PLA-CF",
         "nozzle_temperature": "230",
         "nozzle_temperature_initial_layer": "230",
@@ -184,8 +187,50 @@ MATERIAL_PRESETS: Dict[str, Dict[str, Any]] = {
         "abrasive": True,
         "needs_enclosure": False,
     },
+    "pla-glow": {
+        "filament_type": "PLA",
+        "filament_id": "GFA12",
+        "required_nozzle_HRC": "40",
+        "settings_prefix": "Bambu PLA Glow",
+        "nozzle_temperature": "220",
+        "nozzle_temperature_initial_layer": "220",
+        "bed_temp": "55",
+        "bed_temp_initial": "55",
+        "filament_density": "1.26",
+        "filament_max_volumetric_speed": "18",
+        "filament_flow_ratio": "0.98",
+        "filament_cost": "24.99",
+        "fan_min_speed": "100",
+        "fan_max_speed": "100",
+        "aux_fan_speed": "70",
+        "overhang_fan_speed": "100",
+        "close_fan_the_first_x_layers": "1",
+        "abrasive": True,
+        "needs_enclosure": False,
+    },
+    "pla-translucent": {
+        "filament_type": "PLA",
+        "filament_id": "GFA17",
+        "settings_prefix": "Bambu PLA Translucent",
+        "nozzle_temperature": "220",
+        "nozzle_temperature_initial_layer": "220",
+        "bed_temp": "55",
+        "bed_temp_initial": "55",
+        "filament_density": "1.24",
+        "filament_max_volumetric_speed": "12",
+        "filament_flow_ratio": "0.98",
+        "filament_cost": "22.99",
+        "fan_min_speed": "100",
+        "fan_max_speed": "100",
+        "aux_fan_speed": "70",
+        "overhang_fan_speed": "100",
+        "close_fan_the_first_x_layers": "1",
+        "abrasive": False,
+        "needs_enclosure": False,
+    },
     "petg-hf": {
         "filament_type": "PETG",
+        "filament_id": "GFG02",
         "settings_prefix": "Bambu PETG HF",
         "nozzle_temperature": "245",
         "nozzle_temperature_initial_layer": "230",
@@ -224,6 +269,8 @@ MATERIAL_PRESETS: Dict[str, Dict[str, Any]] = {
     },
     "petg-cf": {
         "filament_type": "PETG-CF",
+        "filament_id": "GFG50",
+        "required_nozzle_HRC": "40",
         "settings_prefix": "Bambu PETG-CF",
         "nozzle_temperature": "255",
         "nozzle_temperature_initial_layer": "255",
@@ -243,6 +290,7 @@ MATERIAL_PRESETS: Dict[str, Dict[str, Any]] = {
     },
     "abs": {
         "filament_type": "ABS",
+        "filament_id": "GFB00",
         "settings_prefix": "Bambu ABS",
         "nozzle_temperature": "270",
         "nozzle_temperature_initial_layer": "260",
@@ -262,6 +310,7 @@ MATERIAL_PRESETS: Dict[str, Dict[str, Any]] = {
     },
     "asa": {
         "filament_type": "ASA",
+        "filament_id": "GFB01",
         "settings_prefix": "Bambu ASA",
         "nozzle_temperature": "270",
         "nozzle_temperature_initial_layer": "270",
@@ -483,6 +532,10 @@ def _normalize_material_preset_key(raw: Any) -> Optional[str]:
         return "pla-matte"
     if text.startswith("pla-silk"):
         return "pla-silk"
+    if text.startswith("pla-glow"):
+        return "pla-glow"
+    if text.startswith("pla-translucent"):
+        return "pla-translucent"
     if text.startswith("pla-cf"):
         return "pla-cf"
     if text.startswith("petg-hf"):
@@ -572,6 +625,269 @@ def _set_per_filament_slot_max_volumetric_speed(
         arr[idx] = value
 
 
+# Exact Bambu Studio compatible filament_settings_id "@BBL <suffix>" table verified against installed Studio profiles.
+# Prevents naive suffix reuse from producing non-existent preset names (e.g., P2S 0.4 uses "P2S 0.4 nozzle" for
+# PLA Translucent and PLA-CF, "P2S" for PLA Glow/Matte/Silk; P1S uses "X1C" for Glow/Translucent/Silk/CF; H2C 0.4
+# uses "H2C 0.4 nozzle" for Glow/Silk/CF and "H2C" for Translucent/Matte).
+FILAMENT_SETTINGS_SUFFIX_MAP: Dict[str, Dict[str, Dict[str, str]]] = {
+    "pla-glow": {
+        "a1": {"0.2": "A1 0.2 nozzle", "0.4": "A1", "0.6": "A1", "0.8": "A1"},
+        "a1_mini": {"0.2": "A1M 0.2 nozzle", "0.4": "A1M", "0.6": "A1M", "0.8": "A1M"},
+        "h2c": {"0.4": "H2C 0.4 nozzle", "0.6": "H2C", "0.8": "H2C"},
+        "h2d": {"0.4": "H2D", "0.6": "H2D", "0.8": "H2D"},
+        "h2d_pro": {"0.2": "H2DP 0.2 nozzle", "0.4": "H2DP", "0.6": "H2DP", "0.8": "H2DP"},
+        "h2s": {"0.4": "H2S", "0.6": "H2S", "0.8": "H2S"},
+        "p1p": {"0.2": "P1P 0.2 nozzle", "0.4": "P1P", "0.6": "P1P 0.6 nozzle", "0.8": "P1P"},
+        "p1s": {"0.2": "X1C 0.2 nozzle", "0.4": "X1C", "0.6": "X1C 0.6 nozzle", "0.8": "X1C"},
+        "p2s": {"0.2": "P2S 0.2 nozzle", "0.4": "P2S", "0.6": "P2S 0.6 nozzle", "0.8": "P2S 0.8 nozzle"},
+        "x1c": {"0.2": "X1C 0.2 nozzle", "0.4": "X1C", "0.6": "X1C 0.6 nozzle", "0.8": "X1C"},
+        "x1e": {"0.2": "X1E 0.2 nozzle", "0.4": "X1E", "0.6": "X1E", "0.8": "X1E"},
+        "x2d": {"0.4": "X2D 0.4 nozzle", "0.6": "X2D", "0.8": "X2D"},
+    },
+    "pla-translucent": {
+        "a1": {"0.2": "A1 0.2 nozzle", "0.4": "A1", "0.6": "A1 0.8 nozzle", "0.8": "A1 0.8 nozzle"},
+        "a1_mini": {"0.2": "A1M 0.2 nozzle", "0.4": "A1M", "0.6": "A1M 0.8 nozzle", "0.8": "A1M 0.8 nozzle"},
+        "h2c": {"0.2": "H2C 0.2 nozzle", "0.4": "H2C", "0.6": "H2C 0.6 nozzle", "0.8": "H2C 0.8 nozzle"},
+        "h2d": {"0.2": "H2D 0.2 nozzle", "0.4": "H2D", "0.6": "H2D 0.6 nozzle", "0.8": "H2D 0.8 nozzle"},
+        "h2d_pro": {"0.2": "H2DP 0.2 nozzle", "0.4": "H2DP", "0.6": "H2DP 0.6 nozzle", "0.8": "H2DP 0.8 nozzle"},
+        "h2s": {"0.2": "H2S 0.2 nozzle", "0.4": "H2S", "0.6": "H2S 0.6 nozzle", "0.8": "H2S 0.8 nozzle"},
+        "p1p": {"0.2": "P1P 0.2 nozzle", "0.4": "P1P", "0.6": "P1P 0.8 nozzle", "0.8": "P1P 0.8 nozzle"},
+        "p1s": {"0.2": "X1C 0.2 nozzle", "0.4": "X1C", "0.6": "X1C 0.8 nozzle", "0.8": "X1C 0.8 nozzle"},
+        "p2s": {"0.2": "P2S 0.2 nozzle", "0.4": "P2S 0.4 nozzle", "0.6": "P2S 0.6 nozzle", "0.8": "P2S 0.8 nozzle"},
+        "x1c": {"0.2": "X1C 0.2 nozzle", "0.4": "X1C", "0.6": "X1C 0.8 nozzle", "0.8": "X1C 0.8 nozzle"},
+        "x1e": {"0.2": "X1C 0.2 nozzle", "0.4": "X1C", "0.6": "X1C 0.8 nozzle", "0.8": "X1C 0.8 nozzle"},
+        "x2d": {"0.2": "X2D 0.2 nozzle", "0.4": "X2D 0.4 nozzle", "0.6": "X2D 0.6 nozzle", "0.8": "X2D 0.8 nozzle"},
+    },
+    "pla-cf": {
+        "a1": {"0.4": "A1", "0.6": "A1 0.8 nozzle", "0.8": "A1 0.8 nozzle"},
+        "a1_mini": {"0.4": "A1M", "0.6": "A1M 0.8 nozzle", "0.8": "A1M 0.8 nozzle"},
+        "h2c": {"0.4": "H2C 0.4 nozzle", "0.6": "H2C", "0.8": "H2C 0.8 nozzle"},
+        "h2d": {"0.4": "H2D 0.4 nozzle", "0.6": "H2D 0.6 nozzle", "0.8": "H2D 0.8 nozzle"},
+        "h2d_pro": {"0.4": "H2DP 0.4 nozzle", "0.6": "H2DP 0.6 nozzle", "0.8": "H2DP 0.8 nozzle"},
+        "h2s": {"0.4": "H2S", "0.6": "H2S 0.6 nozzle", "0.8": "H2S 0.8 nozzle"},
+        "p1s": {"0.4": "X1C", "0.6": "X1C 0.8 nozzle", "0.8": "X1C 0.8 nozzle"},
+        "p2s": {"0.4": "P2S 0.4 nozzle", "0.6": "P2S 0.6 nozzle", "0.8": "P2S 0.8 nozzle"},
+        "x1c": {"0.4": "X1C", "0.6": "X1C 0.8 nozzle", "0.8": "X1C 0.8 nozzle"},
+        "x1e": {"0.4": "X1C", "0.6": "X1C 0.8 nozzle", "0.8": "X1C 0.8 nozzle"},
+        "x2d": {"0.4": "X2D 0.4 nozzle", "0.6": "X2D", "0.8": "X2D 0.8 nozzle"},
+    },
+    "pla-matte": {
+        "a1": {"0.2": "A1 0.2 nozzle", "0.4": "A1", "0.6": "A1", "0.8": "A1"},
+        "a1_mini": {"0.2": "A1M 0.2 nozzle", "0.4": "A1M", "0.6": "A1M", "0.8": "A1M"},
+        "h2c": {"0.2": "H2C 0.2 nozzle", "0.4": "H2C", "0.6": "H2C 0.6 nozzle", "0.8": "H2C 0.8 nozzle"},
+        "h2d": {"0.2": "H2D 0.2 nozzle", "0.4": "H2D", "0.6": "H2D 0.6 nozzle", "0.8": "H2D 0.8 nozzle"},
+        "h2d_pro": {"0.2": "H2DP 0.2 nozzle", "0.4": "H2DP", "0.6": "H2DP 0.6 nozzle", "0.8": "H2DP 0.8 nozzle"},
+        "h2s": {"0.2": "H2S 0.2 nozzle", "0.4": "H2S", "0.6": "H2S 0.6 nozzle", "0.8": "H2S 0.8 nozzle"},
+        "p1s": {"0.2": "X1C 0.2 nozzle", "0.4": "P1S 0.4 nozzle", "0.6": "P1S 0.6 nozzle", "0.8": "X1C 0.8 nozzle"},
+        "p2s": {"0.2": "P2S 0.2 nozzle", "0.4": "P2S", "0.6": "P2S 0.6 nozzle", "0.8": "P2S 0.8 nozzle"},
+        "x1c": {"0.2": "X1C 0.2 nozzle", "0.4": "X1C", "0.6": "X1C 0.6 nozzle", "0.8": "X1C 0.8 nozzle"},
+        "x1e": {"0.2": "X1C 0.2 nozzle", "0.4": "X1C", "0.6": "X1C", "0.8": "X1C 0.8 nozzle"},
+        "x2d": {"0.2": "X2D 0.2 nozzle", "0.4": "X2D 0.4 nozzle", "0.6": "X2D", "0.8": "X2D 0.8 nozzle"},
+    },
+    "pla-silk": {
+        "a1": {"0.2": "A1 0.2 nozzle", "0.4": "A1", "0.6": "A1", "0.8": "A1"},
+        "a1_mini": {"0.2": "A1M 0.2 nozzle", "0.4": "A1M", "0.6": "A1M", "0.8": "A1M"},
+        "h2c": {"0.2": "H2C 0.2 nozzle", "0.4": "H2C 0.4 nozzle", "0.6": "H2C", "0.8": "H2C"},
+        "h2d": {"0.2": "H2D 0.2 nozzle", "0.4": "H2D", "0.6": "H2D", "0.8": "H2D"},
+        "h2d_pro": {"0.2": "H2DP 0.2 nozzle", "0.4": "H2DP", "0.6": "H2DP", "0.8": "H2DP"},
+        "h2s": {"0.2": "H2S 0.2 nozzle", "0.4": "H2S", "0.6": "H2S", "0.8": "H2S"},
+        "p1p": {"0.2": "P1P 0.2 nozzle", "0.4": "P1P", "0.6": "P1P", "0.8": "P1P"},
+        "p1s": {"0.2": "X1C 0.2 nozzle", "0.4": "X1C", "0.6": "X1C", "0.8": "X1C"},
+        "p2s": {"0.2": "P2S 0.2 nozzle", "0.4": "P2S", "0.6": "P2S 0.6 nozzle", "0.8": "P2S 0.8 nozzle"},
+        "x1c": {"0.2": "X1C 0.2 nozzle", "0.4": "X1C", "0.6": "X1C", "0.8": "X1C"},
+        "x1e": {"0.2": "X1C 0.2 nozzle", "0.4": "X1C", "0.6": "X1C", "0.8": "X1C"},
+        "x2d": {"0.2": "X2D 0.2 nozzle", "0.4": "X2D 0.4 nozzle", "0.6": "X2D", "0.8": "X2D"},
+    },
+    "petg-hf": {
+        "a1": {"0.2": "A1 0.2 nozzle", "0.4": "A1", "0.6": "A1", "0.8": "A1 0.8 nozzle"},
+        "a1_mini": {"0.2": "A1M 0.2 nozzle", "0.4": "A1M", "0.6": "A1M", "0.8": "A1M 0.8 nozzle"},
+        "h2c": {"0.2": "H2C 0.2 nozzle", "0.4": "H2C", "0.6": "H2C 0.6 nozzle", "0.8": "H2C 0.8 nozzle"},
+        "h2d": {"0.2": "H2D 0.2 nozzle", "0.4": "H2D 0.4 nozzle", "0.6": "H2D 0.6 nozzle", "0.8": "H2D 0.8 nozzle"},
+        "h2d_pro": {"0.2": "H2DP 0.2 nozzle", "0.4": "H2DP 0.4 nozzle", "0.6": "H2DP 0.6 nozzle", "0.8": "H2DP 0.8 nozzle"},
+        "h2s": {"0.2": "H2S 0.2 nozzle", "0.4": "H2S", "0.6": "H2S 0.6 nozzle", "0.8": "H2S 0.8 nozzle"},
+        "p1p": {"0.2": "X1C 0.2 nozzle", "0.4": "P1P 0.4 nozzle", "0.6": "X1C 0.6 nozzle", "0.8": "X1C 0.8 nozzle"},
+        "p1s": {"0.2": "X1C 0.2 nozzle", "0.4": "X1C", "0.6": "X1C 0.6 nozzle", "0.8": "X1C 0.8 nozzle"},
+        "p2s": {"0.2": "P2S 0.2 nozzle", "0.4": "P2S 0.4 nozzle", "0.6": "P2S 0.6 nozzle", "0.8": "P2S 0.8 nozzle"},
+        "x1c": {"0.2": "X1C 0.2 nozzle", "0.4": "X1C", "0.6": "X1C 0.6 nozzle", "0.8": "X1C 0.8 nozzle"},
+        "x1e": {"0.2": "X1C 0.2 nozzle", "0.4": "X1C", "0.6": "X1C 0.6 nozzle", "0.8": "X1C 0.8 nozzle"},
+        "x2d": {"0.2": "X2D 0.2 nozzle", "0.4": "X2D 0.4 nozzle", "0.6": "X2D", "0.8": "X2D 0.8 nozzle"},
+    },
+    "petg-cf": {
+        "a1": {"0.4": "A1 0.4 nozzle", "0.8": "A1 0.8 nozzle"},
+        "a1_mini": {"0.4": "A1M 0.4 nozzle", "0.6": "A1M", "0.8": "A1M"},
+        "h2c": {"0.4": "H2C 0.4 nozzle", "0.6": "H2C", "0.8": "H2C 0.8 nozzle"},
+        "h2d": {"0.4": "H2D 0.4 nozzle", "0.6": "H2D 0.6 nozzle", "0.8": "H2D 0.8 nozzle"},
+        "h2d_pro": {"0.4": "H2DP 0.4 nozzle", "0.6": "H2DP 0.6 nozzle", "0.8": "H2DP 0.8 nozzle"},
+        "h2s": {"0.4": "H2S", "0.6": "H2S 0.6 nozzle", "0.8": "H2S 0.8 nozzle"},
+        "p1p": {"0.4": "P1P 0.4 nozzle", "0.6": "P1P", "0.8": "P1P"},
+        "p1s": {"0.4": "X1C 0.4 nozzle", "0.6": "X1C", "0.8": "X1C"},
+        "p2s": {"0.4": "P2S 0.4 nozzle", "0.6": "P2S 0.6 nozzle", "0.8": "P2S 0.8 nozzle"},
+        "x1c": {"0.4": "X1C 0.4 nozzle", "0.6": "X1C", "0.8": "X1C"},
+        "x1e": {"0.4": "X1C 0.4 nozzle", "0.6": "X1C", "0.8": "X1C"},
+        "x2d": {"0.4": "X2D 0.4 nozzle", "0.6": "X2D", "0.8": "X2D 0.8 nozzle"},
+    },
+    "abs": {
+        "a1": {"0.2": "A1 0.2 nozzle", "0.4": "A1", "0.6": "A1", "0.8": "A1"},
+        "h2c": {"0.2": "H2C 0.2 nozzle", "0.4": "H2C", "0.6": "H2C 0.6 nozzle", "0.8": "H2C 0.8 nozzle"},
+        "h2d": {"0.2": "H2D 0.2 nozzle", "0.4": "H2D", "0.6": "H2D 0.6 nozzle", "0.8": "H2D 0.8 nozzle"},
+        "h2d_pro": {"0.2": "H2DP 0.2 nozzle", "0.4": "H2DP", "0.6": "H2DP 0.6 nozzle", "0.8": "H2DP 0.8 nozzle"},
+        "h2s": {"0.2": "H2S 0.2 nozzle", "0.4": "H2S", "0.6": "H2S 0.6 nozzle", "0.8": "H2S 0.8 nozzle"},
+        "p1p": {"0.2": "P1P 0.2 nozzle", "0.4": "P1P", "0.6": "P1P 0.6 nozzle", "0.8": "P1P"},
+        "p1s": {"0.2": "X1C 0.2 nozzle", "0.4": "X1C", "0.6": "X1C 0.6 nozzle", "0.8": "X1C 0.8 nozzle"},
+        "p2s": {"0.2": "P2S 0.2 nozzle", "0.4": "P2S", "0.6": "P2S 0.6 nozzle", "0.8": "P2S 0.8 nozzle"},
+        "x1c": {"0.2": "X1C 0.2 nozzle", "0.4": "X1C", "0.6": "X1C 0.6 nozzle", "0.8": "X1C 0.8 nozzle"},
+        "x1e": {"0.2": "X1C 0.2 nozzle", "0.4": "X1C", "0.6": "X1C 0.6 nozzle", "0.8": "X1C 0.8 nozzle"},
+        "x2d": {"0.2": "X2D 0.2 nozzle", "0.4": "X2D 0.4 nozzle", "0.6": "X2D", "0.8": "X2D 0.8 nozzle"},
+    },
+    "asa": {
+        "a1": {"0.2": "A1 0.2 nozzle", "0.4": "A1 0.4 nozzle", "0.6": "A1 0.6 nozzle"},
+        "h2c": {"0.2": "H2C 0.2 nozzle", "0.4": "H2C", "0.6": "H2C 0.6 nozzle", "0.8": "H2C 0.8 nozzle"},
+        "h2d": {"0.2": "H2D 0.2 nozzle", "0.4": "H2D 0.4 nozzle", "0.6": "H2D 0.6 nozzle", "0.8": "H2D 0.8 nozzle"},
+        "h2d_pro": {"0.2": "H2DP 0.2 nozzle", "0.4": "H2DP 0.4 nozzle", "0.6": "H2DP 0.6 nozzle", "0.8": "H2DP 0.8 nozzle"},
+        "h2s": {"0.2": "H2S 0.2 nozzle", "0.4": "H2S", "0.6": "H2S 0.6 nozzle", "0.8": "H2S 0.8 nozzle"},
+        "p1p": {"0.2": "X1C 0.2 nozzle", "0.4": "X1C 0.4 nozzle", "0.6": "X1C", "0.8": "X1C"},
+        "p1s": {"0.2": "X1C 0.2 nozzle", "0.4": "X1C 0.4 nozzle", "0.6": "X1C", "0.8": "X1C"},
+        "p2s": {"0.2": "P2S 0.2 nozzle", "0.4": "P2S 0.4 nozzle", "0.6": "P2S 0.6 nozzle", "0.8": "P2S 0.8 nozzle"},
+        "x1c": {"0.2": "X1C 0.2 nozzle", "0.4": "X1C 0.4 nozzle", "0.6": "X1C", "0.8": "X1C"},
+        "x1e": {"0.2": "X1C 0.2 nozzle", "0.4": "X1C 0.4 nozzle", "0.6": "X1C", "0.8": "X1C"},
+        "x2d": {"0.2": "X2D 0.2 nozzle", "0.4": "X2D 0.4 nozzle", "0.6": "X2D", "0.8": "X2D 0.8 nozzle"},
+    },
+    "tpu-ams": {
+        "a1": {"0.4": "A1", "0.6": "A1", "0.8": "A1"},
+        "a1_mini": {"0.4": "A1M", "0.6": "A1M", "0.8": "A1M"},
+        "h2c": {"0.4": "H2C 0.4 nozzle", "0.6": "H2C", "0.8": "H2C 0.8 nozzle"},
+        "h2d": {"0.4": "H2D", "0.6": "H2D 0.6 nozzle", "0.8": "H2D 0.8 nozzle"},
+        "h2d_pro": {"0.4": "H2DP", "0.6": "H2DP 0.6 nozzle", "0.8": "H2DP 0.8 nozzle"},
+        "h2s": {"0.4": "H2S", "0.6": "H2S 0.6 nozzle", "0.8": "H2S 0.8 nozzle"},
+        "p1p": {"0.4": "P1P", "0.6": "P1P 0.6 nozzle", "0.8": "P1P"},
+        "p1s": {"0.4": "X1C", "0.6": "X1C 0.6 nozzle", "0.8": "X1C"},
+        "p2s": {"0.4": "P2S", "0.6": "P2S 0.6 nozzle", "0.8": "P2S 0.8 nozzle"},
+        "x1c": {"0.4": "X1C", "0.6": "X1C 0.6 nozzle", "0.8": "X1C"},
+        "x1e": {"0.4": "X1C", "0.6": "X1C 0.6 nozzle", "0.8": "X1C"},
+        "x2d": {"0.4": "X2D 0.4 nozzle", "0.6": "X2D", "0.8": "X2D 0.8 nozzle"},
+    },
+    "support-pla": {
+        "a1": {"0.2": "A1 0.2 nozzle", "0.4": "A1", "0.6": "A1", "0.8": "A1"},
+        "a1_mini": {"0.2": "A1M 0.2 nozzle", "0.4": "A1M", "0.6": "A1M", "0.8": "A1M"},
+        "h2c": {"0.2": "H2C 0.2 nozzle", "0.4": "H2C 0.4 nozzle", "0.6": "H2C", "0.8": "H2C 0.8 nozzle"},
+        "h2d": {"0.2": "H2D 0.2 nozzle", "0.4": "H2D", "0.6": "H2D 0.6 nozzle", "0.8": "H2D 0.8 nozzle"},
+        "h2d_pro": {"0.2": "H2DP 0.2 nozzle", "0.4": "H2DP", "0.6": "H2DP 0.6 nozzle", "0.8": "H2DP 0.8 nozzle"},
+        "h2s": {"0.2": "H2S 0.2 nozzle", "0.4": "H2S", "0.6": "H2S 0.6 nozzle", "0.8": "H2S 0.8 nozzle"},
+        "p1p": {"0.2": "P1P 0.2 nozzle", "0.4": "P1P", "0.6": "P1P 0.6 nozzle", "0.8": "P1P"},
+        "p1s": {"0.2": "X1C 0.2 nozzle", "0.4": "X1C", "0.6": "X1C 0.6 nozzle", "0.8": "X1C 0.8 nozzle"},
+        "p2s": {"0.2": "P2S 0.2 nozzle", "0.4": "P2S", "0.6": "P2S 0.6 nozzle", "0.8": "P2S 0.8 nozzle"},
+        "x1c": {"0.2": "X1C 0.2 nozzle", "0.4": "X1C", "0.6": "X1C 0.6 nozzle", "0.8": "X1C 0.8 nozzle"},
+        "x1e": {"0.2": "X1C 0.2 nozzle", "0.4": "X1C", "0.6": "X1C 0.6 nozzle", "0.8": "X1C 0.8 nozzle"},
+        "x2d": {"0.2": "X2D 0.2 nozzle", "0.4": "X2D 0.4 nozzle", "0.6": "X2D", "0.8": "X2D 0.8 nozzle"},
+    },
+}
+
+# Verified Bambu Studio 02.09.02.62 nozzle-specific temperature / volumetric speed overrides
+# where a 0.2 mm nozzle profile differs from the 0.4 mm baseline.
+NOZZLE_MATERIAL_OVERRIDES: Dict[Tuple[str, str, str], Dict[str, str]] = {
+    ("pla-translucent", "h2c", "0.2"): {"nozzle_temperature": "230", "nozzle_temperature_initial_layer": "230", "filament_max_volumetric_speed": "1"},
+    ("pla-translucent", "h2s", "0.2"): {"nozzle_temperature": "230", "nozzle_temperature_initial_layer": "230", "filament_max_volumetric_speed": "1"},
+    ("pla-translucent", "p2s", "0.2"): {"nozzle_temperature": "240", "nozzle_temperature_initial_layer": "240", "filament_max_volumetric_speed": "1.6"},
+    ("pla-translucent", "a1", "0.2"): {"filament_max_volumetric_speed": "1.6"},
+    ("pla-translucent", "a1_mini", "0.2"): {"filament_max_volumetric_speed": "1.6"},
+    ("pla-translucent", "x1c", "0.2"): {"filament_max_volumetric_speed": "1.6"},
+    ("pla-translucent", "x1e", "0.2"): {"filament_max_volumetric_speed": "1.6"},
+    ("pla-translucent", "p1s", "0.2"): {"filament_max_volumetric_speed": "1.6"},
+    ("pla-translucent", "p1p", "0.2"): {"filament_max_volumetric_speed": "1.6"},
+    ("pla-translucent", "h2d", "0.2"): {"filament_max_volumetric_speed": "1.6"},
+    ("pla-translucent", "h2d_pro", "0.2"): {"filament_max_volumetric_speed": "1.6"},
+}
+
+# Exact allowlist of non-Basic live AMS sub_brand tokens that map safely to MATERIAL_PRESETS.
+# Intentionally omits "PLA Basic" so untouched Basic slots keep their printer-template defaults intact.
+AMS_SUBBRAND_ALLOWLIST: Dict[str, str] = {
+    "pla glow": "pla-glow",
+    "pla translucent": "pla-translucent",
+    "pla matte": "pla-matte",
+    "pla silk": "pla-silk",
+    "pla silk+": "pla-silk",
+    "pla-cf": "pla-cf",
+    "pla cf": "pla-cf",
+    "petg hf": "petg-hf",
+    "petg-hf": "petg-hf",
+    "petg basic": "petg",
+    "petg translucent": "petg",
+    "petg-cf": "petg-cf",
+    "petg cf": "petg-cf",
+    "abs": "abs",
+    "asa": "asa",
+    "tpu for ams": "tpu-ams",
+    "support for pla": "support-pla",
+    "support for pla/petg": "support-pla",
+}
+
+
+def _resolve_filament_settings_id(
+    mkey: str,
+    spec: Mapping[str, Any],
+    profile: bambu_printers.PrinterProfile,
+    cur_fsid: str,
+) -> str:
+    prefix = str(spec["settings_prefix"])
+    mapped_suffix = FILAMENT_SETTINGS_SUFFIX_MAP.get(mkey, {}).get(profile.key, {}).get(str(profile.nozzle_mm))
+    if mapped_suffix:
+        return f"{prefix} @BBL {mapped_suffix}"
+    if " @BBL " in cur_fsid:
+        suffix = cur_fsid.split(" @BBL ", 1)[1]
+        return f"{prefix} @BBL {suffix}"
+    return prefix
+
+
+def _extract_ams_slot_materials(
+    ams_status: Mapping[str, Any],
+    filament_count: int,
+    *,
+    default_material: str = "pla",
+    explicit_material: bool = False,
+) -> Dict[int, str]:
+    """Extract RFID-verified non-Basic per-slot material preset keys from live AMS sub_brand metadata."""
+    inferred: Dict[int, str] = {}
+    default_key = _normalize_material_preset_key(default_material) or "pla"
+    # Only auto-sync AMS sub-brands when the caller did NOT pass an explicit --material / manifest material;
+    # explicit --material pla or --material petg-hf remains authoritative across the plate.
+    if explicit_material or default_key != "pla":
+        return inferred
+    for slot in ams_status.get("ams_slots") or []:
+        number = int(slot.get("slot") or 0)
+        src = str(slot.get("slot_assignment_source") or "").lower()
+        rfid_trusted = bool(slot.get("rfid_verified")) or src == "rfid"
+        if (
+            not 1 <= number <= filament_count
+            or not slot.get("present")
+            or slot.get("needs_manual_assignment")
+            or not rfid_trusted
+        ):
+            continue
+        raw_sub = str(slot.get("sub_brand") or "").strip().lower()
+        raw_sub = re.sub(r"\s+", " ", raw_sub)
+        mkey = AMS_SUBBRAND_ALLOWLIST.get(raw_sub)
+        if mkey:
+            inferred[number] = mkey
+    return inferred
+
+
+def _project_filament_settings_id(proj: Mapping[str, Any], slot: int) -> str:
+    arr = proj.get("filament_settings_id")
+    if isinstance(arr, list) and arr:
+        if len(arr) == 1:
+            return str(arr[0] or "").strip()
+        colors = proj.get("filament_colour")
+        n_fil = len(colors) if isinstance(colors, list) and colors else len(arr)
+        if n_fil > 0 and len(arr) >= n_fil and len(arr) % n_fil == 0:
+            stride = len(arr) // n_fil
+            idx = (slot - 1) * stride
+            if 0 <= idx < len(arr):
+                return str(arr[idx] or "").strip()
+        elif 1 <= slot <= len(arr):
+            return str(arr[slot - 1] or "").strip()
+    return ""
+
+
 def _apply_material_presets(
     proj: Dict[str, Any],
     profile: bambu_printers.PrinterProfile,
@@ -583,7 +899,9 @@ def _apply_material_presets(
 ) -> List[str]:
     """Apply verified material preset parameters per slot using each key's actual template stride.
 
-    Enforces 0.2 mm abrasive blocking and emits open-frame enclosure advisories.
+    Mutates only slots whose resolved material differs from baseline template PLA (or all slots when
+    a non-PLA global material is requested), preserving printer-specific template values on untouched
+    PLA Basic slots. Enforces 0.2 mm abrasive blocking and emits open-frame enclosure advisories.
     """
     notes: List[str] = []
     overrides = set(explicit_overrides or ())
@@ -608,23 +926,39 @@ def _apply_material_presets(
         )
         for slot_idx in range(n_fil):
             slot_num = slot_idx + 1
+            if default_key == "pla" and slot_num not in per_slot:
+                continue
             mkey = per_slot.get(slot_num, default_key)
+            if default_key == "pla" and mkey == "pla":
+                continue
             spec = MATERIAL_PRESETS[mkey]
+            noz_ovr = NOZZLE_MATERIAL_OVERRIDES.get((mkey, profile.key, str(profile.nozzle_mm)), {})
+            eff_nozzle_temp = noz_ovr.get("nozzle_temperature", spec["nozzle_temperature"])
+            eff_nozzle_init = noz_ovr.get("nozzle_temperature_initial_layer", spec["nozzle_temperature_initial_layer"])
+            eff_mvs = noz_ovr.get("filament_max_volumetric_speed", spec["filament_max_volumetric_speed"])
             was_pla_slot = _project_filament_type(proj, slot_num).upper() == "PLA"
+            keep_pla_bed = spec["filament_type"] == "PLA" and was_pla_slot
             if "filament_type" not in overrides:
                 _set_per_filament_slot_value(proj, "filament_type", slot_idx, n_fil, spec["filament_type"])
+            if "filament_ids" not in overrides and spec.get("filament_id"):
+                _set_per_filament_slot_value(proj, "filament_ids", slot_idx, n_fil, str(spec["filament_id"]))
+            if "required_nozzle_HRC" not in overrides and spec.get("required_nozzle_HRC"):
+                _set_per_filament_slot_value(
+                    proj, "required_nozzle_HRC", slot_idx, n_fil, str(spec["required_nozzle_HRC"])
+                )
             if "nozzle_temperature" not in overrides:
-                _set_per_filament_slot_value(proj, "nozzle_temperature", slot_idx, n_fil, spec["nozzle_temperature"])
+                _set_per_filament_slot_value(proj, "nozzle_temperature", slot_idx, n_fil, eff_nozzle_temp)
             if "nozzle_temperature_initial_layer" not in overrides:
                 _set_per_filament_slot_value(
-                    proj, "nozzle_temperature_initial_layer", slot_idx, n_fil, spec["nozzle_temperature_initial_layer"]
+                    proj, "nozzle_temperature_initial_layer", slot_idx, n_fil, eff_nozzle_init
                 )
-            for bk in bed_keys_normal:
-                if bk not in overrides:
-                    _set_per_filament_slot_value(proj, bk, slot_idx, n_fil, spec["bed_temp"])
-            for bk in bed_keys_init:
-                if bk not in overrides:
-                    _set_per_filament_slot_value(proj, bk, slot_idx, n_fil, spec["bed_temp_initial"])
+            if not keep_pla_bed:
+                for bk in bed_keys_normal:
+                    if bk not in overrides:
+                        _set_per_filament_slot_value(proj, bk, slot_idx, n_fil, spec["bed_temp"])
+                for bk in bed_keys_init:
+                    if bk not in overrides:
+                        _set_per_filament_slot_value(proj, bk, slot_idx, n_fil, spec["bed_temp_initial"])
             if "filament_density" not in overrides:
                 _set_per_filament_slot_value(proj, "filament_density", slot_idx, n_fil, spec["filament_density"])
             if "filament_max_volumetric_speed" not in overrides:
@@ -632,7 +966,7 @@ def _apply_material_presets(
                     proj,
                     slot_idx,
                     n_fil,
-                    spec["filament_max_volumetric_speed"],
+                    eff_mvs,
                     keep_existing=(mkey == "pla" and was_pla_slot),
                 )
             if "filament_flow_ratio" not in overrides:
@@ -659,11 +993,7 @@ def _apply_material_presets(
                     stride = len(fsids) // n_fil
                     for sub in range(stride):
                         cur = str(fsids[slot_idx * stride + sub] or "")
-                        if " @BBL " in cur:
-                            suffix = cur.split(" @BBL ", 1)[1]
-                            fsids[slot_idx * stride + sub] = f"{spec['settings_prefix']} @BBL {suffix}"
-                        else:
-                            fsids[slot_idx * stride + sub] = spec["settings_prefix"]
+                        fsids[slot_idx * stride + sub] = _resolve_filament_settings_id(mkey, spec, profile, cur)
             if filaments_used is None or slot_num in filaments_used:
                 applied_labels.append(f"slot {slot_num}={spec['settings_prefix']} ({spec['nozzle_temperature']}C/{spec['bed_temp']}C)")
         if applied_labels:
@@ -676,8 +1006,10 @@ def _apply_material_presets(
     for slot_num in check_slots:
         mkey = per_slot.get(slot_num, default_key)
         proj_ft = _project_filament_type(proj, slot_num)
-        if _is_abrasive_material(mkey) or _is_abrasive_material(proj_ft):
-            abrasive_hits.append(f"slot {slot_num} ({(proj_ft or mkey).upper()})")
+        proj_fsid = _project_filament_settings_id(proj, slot_num)
+        if _is_abrasive_material(mkey) or _is_abrasive_material(proj_ft) or _is_abrasive_material(proj_fsid):
+            label = proj_fsid or proj_ft or mkey
+            abrasive_hits.append(f"slot {slot_num} ({label})")
         if _needs_enclosure_material(mkey) or _needs_enclosure_material(proj_ft):
             enclosure_hits.append(f"slot {slot_num} ({(proj_ft or mkey).upper()})")
 
@@ -1627,14 +1959,16 @@ def audit_3mf(
         # 4c. Material safety gates: abrasive filaments on 0.2mm nozzle (blocker) and high-warp on open-frame (warning)
         for slot in filaments_used:
             ftype = _project_filament_type(proj, slot)
-            if not ftype:
+            fsid = _project_filament_settings_id(proj, slot)
+            if not ftype and not fsid:
                 continue
-            if profile.nozzle_mm == "0.2" and _is_abrasive_material(ftype):
+            if profile.nozzle_mm == "0.2" and (_is_abrasive_material(ftype) or _is_abrasive_material(fsid)):
+                label = fsid or ftype
                 errors.append(
-                    f"Filament slot {slot} ({ftype}) is abrasive and blocked on a 0.2 mm nozzle ({profile.label}); "
+                    f"Filament slot {slot} ({label}) is abrasive and blocked on a 0.2 mm nozzle ({profile.label}); "
                     "use a >=0.4 mm hardened nozzle."
                 )
-            if not profile.enclosed and _needs_enclosure_material(ftype):
+            if ftype and not profile.enclosed and _needs_enclosure_material(ftype):
                 warnings.append(
                     f"Filament slot {slot} ({ftype}) is a high-warp/chamber material on open-frame {profile.name}; "
                     "warping or layer splitting is likely without an enclosure."
@@ -2636,6 +2970,10 @@ def pack_from_manifest(
     resolved_mode = str(mode or manifest.get("mode") or "art").strip().lower()
     if resolved_mode not in ("art", "functional", "hueforge"):
         raise ValueError(f"Unsupported pack mode {resolved_mode!r}; expected art, functional, or hueforge")
+    explicit_material_requested = bool(
+        (material is not None and str(material).strip())
+        or (manifest.get("material") is not None and str(manifest.get("material")).strip())
+    )
     resolved_material = str(material or manifest.get("material") or "pla").strip().lower()
 
     default_preset = profile.default_presets.get(resolved_mode)
@@ -2915,6 +3253,17 @@ def pack_from_manifest(
                 slot_materials[int(sk)] = str(sv)
             except (TypeError, ValueError):
                 continue
+    subbrands_synced: Dict[int, str] = {}
+    if ams_status is not None and "filament_settings_id" not in explicit_overrides:
+        for slot_num, inferred_mkey in _extract_ams_slot_materials(
+            ams_status,
+            filament_count,
+            default_material=resolved_material,
+            explicit_material=explicit_material_requested,
+        ).items():
+            if slot_num not in slot_materials:
+                slot_materials[slot_num] = inferred_mkey
+                subbrands_synced[slot_num] = inferred_mkey
     mat_preset_notes = _apply_material_presets(
         proj,
         profile,
@@ -2924,6 +3273,11 @@ def pack_from_manifest(
         filaments_used=sorted(filaments_used),
     )
     mode_notes.extend(mat_preset_notes)
+    if subbrands_synced:
+        mode_notes.append(
+            "filament sub-brands synced from live AMS: "
+            + ", ".join(f"slot {k}={v}" for k, v in sorted(subbrands_synced.items()))
+        )
 
     # Multi-nozzle printers: pin each filament to the nozzle its spool feeds, or leave it to Bambu Studio.
     filament_map_mode = bambu_printers.FILAMENT_MAP_MODE_AUTO
@@ -3148,6 +3502,7 @@ def pack_from_manifest(
         "filament_nozzles": nozzle_report,
         "hotends": hotend_report,
         "filament_colors_synced": colors_synced,
+        "filament_subbrands_synced": {str(k): v for k, v in sorted(subbrands_synced.items())},
         "mode": resolved_mode,
         "material": resolved_material,
         "auto_arranged": layout_placements is not None,

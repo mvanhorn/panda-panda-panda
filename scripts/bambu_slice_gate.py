@@ -9,6 +9,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import subprocess
 import sys
 import time
@@ -148,6 +149,9 @@ def _extract_waste_and_cost(
         "waste_ratio_pct": None,
         "estimated_filament_cost_usd": None,
         "cost_source": "unavailable",
+        "support_evidence": "unavailable",
+        "support_toolpaths_present": None,
+        "support_g": None,
     }
     if not exported_3mf.is_file():
         return unavailable
@@ -159,11 +163,14 @@ def _extract_waste_and_cost(
     abs_e = 0.0
     in_flush = False
     in_tower = False
+    in_support = False
     active_tool = 0
     flush_mm_by_tool: Dict[int, float] = {}
     tower_mm_by_tool: Dict[int, float] = {}
+    support_mm_by_tool: Dict[int, float] = {}
     total_mm_by_tool: Dict[int, float] = {}
     has_ext_moves = False
+    has_support_ext = False
     est_cost: Optional[float] = None
     cost_source = "unavailable"
 
@@ -260,9 +267,13 @@ def _extract_waste_and_cost(
                             in_flush = True
                         elif line == "; FLUSH_END":
                             in_flush = False
-                        elif line.startswith("; FEATURE:"):
-                            feat = line.split(":", 1)[1].strip().lower()
-                            in_tower = feat == "prime tower"
+                        else:
+                            comment_body = line.lstrip("; \t")
+                            upper_body = comment_body.upper()
+                            if upper_body.startswith("FEATURE:") or upper_body.startswith("TYPE:"):
+                                feat = comment_body.split(":", 1)[1].strip().lower()
+                                in_tower = feat == "prime tower"
+                                in_support = feat.startswith("support")
                         continue
 
                     code = line.split(";", 1)[0].strip()
@@ -310,6 +321,12 @@ def _extract_waste_and_cost(
                                     flush_mm_by_tool[active_tool] = flush_mm_by_tool.get(active_tool, 0.0) + delta
                                 elif in_tower:
                                     tower_mm_by_tool[active_tool] = tower_mm_by_tool.get(active_tool, 0.0) + delta
+                                elif in_support:
+                                    # Count only printing extrusion moves (with XY travel and positive E);
+                                    # ignore retractions (delta < 0) and standalone E-only priming moves.
+                                    if delta > 0.0 and re.search(r"(?:^|\s)[XY][-+]?\d", m_mv.group(1), re.IGNORECASE):
+                                        has_support_ext = True
+                                        support_mm_by_tool[active_tool] = support_mm_by_tool.get(active_tool, 0.0) + delta
     except (zipfile.BadZipFile, OSError):
         return unavailable
 
@@ -333,6 +350,8 @@ def _extract_waste_and_cost(
 
     flush_g = _sum_tool_grams(flush_mm_by_tool)
     tower_g = _sum_tool_grams(tower_mm_by_tool)
+    support_g = _sum_tool_grams(support_mm_by_tool)
+    support_present = bool(has_support_ext and any(v > 0.0 for v in support_mm_by_tool.values()))
     parsed_total_g = _sum_tool_grams(total_mm_by_tool)
     eff_total_g = round(float(total_weight_g), 2) if isinstance(total_weight_g, (int, float)) and total_weight_g > 0 else parsed_total_g
     waste_g = round(min(eff_total_g, flush_g + tower_g), 2)
@@ -350,7 +369,93 @@ def _extract_waste_and_cost(
         "waste_ratio_pct": ratio,
         "estimated_filament_cost_usd": est_cost,
         "cost_source": cost_source,
+        "support_evidence": "gcode",
+        "support_toolpaths_present": support_present,
+        "support_g": support_g,
     }
+
+
+def _input_support_requested(input_3mf: Path, plate_index: int = 1) -> bool:
+    """Read enable_support from project settings and per-object/part metadata for the selected plate."""
+    if not input_3mf.is_file():
+        return False
+
+    def _is_enabled(val: Any) -> bool:
+        if isinstance(val, list):
+            val = val[0] if val else "0"
+        return str(val).strip().lower() in ("1", "true")
+
+    def _is_disabled(val: Any) -> bool:
+        if isinstance(val, list):
+            val = val[0] if val else "0"
+        return str(val).strip().lower() in ("0", "false")
+
+    try:
+        with zipfile.ZipFile(input_3mf, "r") as zf:
+            names = set(zf.namelist())
+            global_enabled = False
+            if "Metadata/project_settings.config" in names:
+                proj = json.loads(zf.read("Metadata/project_settings.config").decode("utf-8"))
+                global_enabled = _is_enabled(proj.get("enable_support", "0"))
+
+            if "Metadata/model_settings.config" not in names:
+                return global_enabled
+
+            ms_root = ET.fromstring(zf.read("Metadata/model_settings.config"))
+            plate_obj_ids: Optional[set] = None
+            plates = ms_root.findall("plate")
+            if plates:
+                chosen_plate = None
+                for pel in plates:
+                    pidx = None
+                    for meta in pel.findall("metadata"):
+                        if meta.attrib.get("key") == "plater_id":
+                            try:
+                                pidx = int(meta.attrib.get("value", ""))
+                            except ValueError:
+                                pidx = None
+                    if pidx == plate_index:
+                        chosen_plate = pel
+                        break
+                if chosen_plate is None and 1 <= plate_index <= len(plates):
+                    chosen_plate = plates[plate_index - 1]
+                if chosen_plate is not None:
+                    ids = set()
+                    for inst in chosen_plate.findall("model_instance"):
+                        for meta in inst.findall("metadata"):
+                            if meta.attrib.get("key") == "object_id" and meta.attrib.get("value"):
+                                ids.add(meta.attrib["value"])
+                    if ids:
+                        plate_obj_ids = ids
+
+            obj_overrides: List[Optional[bool]] = []
+            for obj_el in ms_root.findall("object"):
+                oid = obj_el.attrib.get("id", "")
+                if plate_obj_ids is not None and oid not in plate_obj_ids:
+                    continue
+                obj_val: Optional[bool] = None
+                for meta in obj_el.findall("metadata"):
+                    if meta.attrib.get("key") == "enable_support":
+                        raw = meta.attrib.get("value", "")
+                        if _is_enabled(raw):
+                            obj_val = True
+                        elif _is_disabled(raw):
+                            obj_val = False
+                for part_el in obj_el.findall("part"):
+                    for meta in part_el.findall("metadata"):
+                        if meta.attrib.get("key") == "enable_support" and _is_enabled(meta.attrib.get("value", "")):
+                            return True
+                if obj_val is True:
+                    return True
+                obj_overrides.append(obj_val)
+
+            if global_enabled:
+                if obj_overrides and all(v is False for v in obj_overrides):
+                    return False
+                return True
+            return False
+    except (zipfile.BadZipFile, OSError, json.JSONDecodeError, UnicodeDecodeError, ET.ParseError):
+        return False
 
 
 def _extract_slice_info_metrics(exported_3mf: Path, plate_index: Optional[int] = None) -> Dict[str, Any]:
@@ -985,6 +1090,21 @@ def run_slice_gate(
     else:
         plate_objects = []
         waste_and_cost = _extract_waste_and_cost(Path(""), plate_index=resolved_plate, total_weight_g=None)
+
+    support_requested = _input_support_requested(input_path, plate_index=resolved_plate)
+    support_evidence = waste_and_cost.get("support_evidence", "unavailable")
+    support_present = waste_and_cost.get("support_toolpaths_present")
+    support_g = waste_and_cost.get("support_g")
+    slice_summary["support_requested"] = support_requested
+    slice_summary["support_evidence"] = support_evidence
+    slice_summary["support_toolpaths_present"] = support_present
+    slice_summary["support_g"] = support_g
+    if slice_succeeded and support_requested and support_evidence == "gcode" and not support_present:
+        advisories.append(
+            "Support was enabled in project settings (enable_support=1), but Bambu Studio generated 0 g of "
+            "support toolpaths in the sliced G-code; verify overhang coverage in Bambu Studio Preview or lower "
+            "support_threshold_angle if cantilevered limbs or arches need support."
+        )
 
     runway_report: Optional[Dict[str, Any]] = None
     if (check_runway or status_file) and result_json_path.is_file():

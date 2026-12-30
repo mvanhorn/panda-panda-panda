@@ -194,6 +194,21 @@ def inspect_steps(input_path: Path, manifest_path: Optional[Path] = None) -> Dic
     has_flexi = bool(manifest.get("flexi_joint")) or any("flexi" in n.lower() for n in obj_names)
     has_bridge = bool(manifest.get("sacrificial_bridge"))
 
+    small_parts: List[Dict[str, Any]] = []
+    for i, obj in enumerate(objects):
+        verts = [v for p in (obj.get("parts") or []) for v in (p.get("verts") or [])]
+        if not verts:
+            continue
+        xs = [float(v[0]) for v in verts]
+        ys = [float(v[1]) for v in verts]
+        zs = [float(v[2]) for v in verts]
+        size_mm = (max(xs) - min(xs), max(ys) - min(ys), max(zs) - min(zs))
+        if bcp.is_tiny_loose_part(size_mm):
+            small_parts.append({
+                "name": str(obj.get("name") or f"object_{i + 1}"),
+                "size_mm": [round(v, 2) for v in size_mm],
+            })
+
     if pause_zs:
         triggers.append("pause_z")
         z_list = ", ".join(f"{z:g} mm" for z in pause_zs)
@@ -202,6 +217,19 @@ def inspect_steps(input_path: Path, manifest_path: Optional[Path] = None) -> Dic
             "title": f"Mid-print insert at Z = {z_list}",
             "do": f"When the printer pauses (M400 U1) at {z_list}, verify magnet/nut polarity, seat flush below the top layer, and tap Resume.",
             "avoid": "Do not bump the build plate or leave hardware protruding above the paused layer where the nozzle can strike it.",
+        })
+
+    if small_parts:
+        triggers.append("small_parts_keep")
+        sp_names = ", ".join(
+            f"{sp['name']} ({sp['size_mm'][0]:g}x{sp['size_mm'][1]:g}x{sp['size_mm'][2]:g} mm)"
+            for sp in small_parts[:6]
+        )
+        steps.append({
+            "kind": "small_parts_keep",
+            "title": f"Collect & keep {len(small_parts)} small printed part(s) off the plate",
+            "do": f"Before sweeping brims, prime towers, or support scraps into the trash, locate and set aside small part(s): {sp_names}. Place them in a small cup or tray until assembly.",
+            "avoid": "Do not sweep small alignment dowels, pins, or tiny trim parts off the build plate alongside support scraps or purge lines.",
         })
 
     if has_multi_part:
@@ -271,7 +299,7 @@ def inspect_steps(input_path: Path, manifest_path: Optional[Path] = None) -> Dic
         steps.append({
             "kind": "disconnect_supports",
             "title": "Disconnect standing supports and stabilizer fins",
-            "do": "Wait until cool, brace the main print right next to the seam, and fold standing stabilizer fins or tree pillars cleanly outward.",
+            "do": "Wait until cool, brace the main print right next to the seam, and fold standing stabilizer fins or tree pillars cleanly outward. Use micro flush cutters or mini bent-nose pliers around delicate limbs, ears, or narrow cavities.",
             "avoid": "Never yank upward or pry sideways against delicate upper domes, ears, or thin limbs. Snip stubborn tips with flush cutters.",
         })
 
@@ -404,7 +432,7 @@ def inspect_steps(input_path: Path, manifest_path: Optional[Path] = None) -> Dic
         pause_steps_list = [s for s in steps if s.get("kind") == "pause_insert"]
         prep_steps_list = [
             s for s in steps
-            if s.get("kind") in ("disconnect_supports", "disconnect_brim", "punch_bridge")
+            if s.get("kind") in ("small_parts_keep", "disconnect_supports", "disconnect_brim", "punch_bridge")
         ]
         flexi_steps_list = [s for s in steps if s.get("kind") == "disconnect_flexi"]
 
@@ -508,6 +536,7 @@ def inspect_steps(input_path: Path, manifest_path: Optional[Path] = None) -> Dic
         "triggers": triggers,
         "object_count": len(objects),
         "objects": obj_names,
+        "small_parts": small_parts,
         "pause_z": pause_zs,
         "enable_support": has_supports,
         "brim_type": brim_type,
@@ -2712,11 +2741,21 @@ def _plate_steps(job: dict, plate: dict) -> List[dict]:
         steps.append(dict(kind="pause_insert", title=f"Pause at Z = {z:g} mm",
                           do=f"At the {z:g} mm pause, seat " + "; ".join(inserts) + ". Check orientation and clearance.",
                           avoid="Do not resume if any insert is missing or protrudes into the nozzle path."))
+    small_parts = plate.get("small_parts")
+    if small_parts:
+        sp_names = ", ".join(str(sp.get("name") if isinstance(sp, dict) else sp) for sp in small_parts[:6])
+        steps.append(dict(kind="small_parts_keep", title=f"Collect & keep {len(small_parts)} small printed part(s)",
+                          do=f"Before sweeping supports or brims off the plate, set aside small part(s): {sp_names}.",
+                          avoid="Do not sweep small alignment dowels or pins into the trash with support scraps."))
+    elif small_parts is None and plate.get("small_parts_checked") is False:
+        steps.append(dict(kind="small_parts_keep", title="Check build plate for small loose parts",
+                          do="Model geometry was unavailable in the final archive; visually inspect the build plate and set aside any small dowels, pins, or trim pieces before sweeping supports or brims.",
+                          avoid="Do not sweep small printed parts into the trash with support scraps."))
     support = str(plate["supports"]).lower()
     if support not in ("0", "false"):
         title = "Remove supports" if support in ("1", "true") else "Check for supports in Studio"
         steps.append(dict(kind="disconnect_supports", title=title,
-                          do="After cooling, brace the part at the seam and snip away only confirmed support material.",
+                          do="After cooling, brace the part at the seam and snip away only confirmed support material using micro flush cutters or mini bent-nose pliers around delicate features.",
                           avoid="Do not lever against thin walls or tabs."))
     brim = plate["brim_type"]
     if brim != "no_brim":

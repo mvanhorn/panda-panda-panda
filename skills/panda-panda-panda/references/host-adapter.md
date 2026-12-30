@@ -35,7 +35,7 @@ Give the operator the selected plate's local paths. Studio can re-slice without 
 
 Give these checks to the operator:
 
-1. Open the selected `sliced` archive in Studio. Compare the preview with the CAD image, count the parts and check the insert layers. If Studio needs the `packed` project instead, save the final sliced plate separately. A re-slice needs fresh review, including warnings, settings, pauses, quantities and filament use.
+1. Open the selected `sliced` archive in Studio. Compare the preview with the CAD image, count the parts (flagging any small loose dowels/pins so they are not swept away with supports), check insert layers, and when supports were requested confirm visible tree/normal support toolpaths (`support_g > 0`) under every overhanging limb or arch. If Studio needs the `packed` project instead, save the final sliced plate separately. A re-slice needs fresh review, including warnings, settings, pauses, quantities and filament use.
 2. Immediately before Send, confirm the exact device, installed nozzle diameter and each filament's physical slot, color, material and nozzle side. Verify remaining grams cover each `buffered_g` (15% margin). For an unassigned spool, identify it physically and set the correct material and color in Device. After a swap or mapping change, refresh preparation and review.
 3. Check `IDLE` or `FINISH`, zero print error, no active alerts and a clear bed in person or on a fresh live camera frame. A cached frame or saved status is insufficient. Stop on any unknown or mismatch.
 4. Approve only this job in Studio and stay for attended pauses. Save the job ID and final sliced file. If the result is uncertain, check the printer before any retry. A running job with a matching name does not prove identity.

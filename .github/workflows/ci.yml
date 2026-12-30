@@ -47,7 +47,7 @@ jobs:
         run: python3 -m pip install --upgrade pytest -r requirements-cad.txt
       - name: Run parametric geometry and preparation tests
         run: |
-          python3 -m pytest -v -rs --junitxml=cad.xml tests/test_cad_lib.py tests/test_bambu_prepare.py
+          python3 -m pytest -v -rs --junitxml=cad.xml tests/test_cad_lib.py tests/test_bambu_prepare.py tests/test_lamp_postmortem_gates.py
           if grep -q '<skipped' cad.xml; then exit 1; fi
 
   test-analysis:

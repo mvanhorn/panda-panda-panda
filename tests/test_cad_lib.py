@@ -402,3 +402,59 @@ def test_scaled_with_preserved_hardware_nonuniform_z_and_pause_height() -> None:
     assert (scaled ^ probe_inside).volume() == 0.0
     assert (scaled ^ probe_above).volume() == pytest.approx(4.0, abs=0.05)
 
+
+def test_led_lamp_kit_001_well_open_top_and_headroom_guards(tmp_path: Path) -> None:
+    # Closed tunnel and unsupported modes must be rejected upfront
+    with pytest.raises(ValueError, match="open_top"):
+        cad_lib.led_lamp_kit_001_well(outer_radius_mm=39.0, base_height_mm=16.0, channel_mode="closed_tunnel")
+    with pytest.raises(ValueError, match="open_top"):
+        cad_lib.led_lamp_kit_001_well(outer_radius_mm=39.0, base_height_mm=16.0, channel_mode="open_bottom")
+    with pytest.raises(ValueError, match="cord_width_mm"):
+        cad_lib.led_lamp_kit_001_well(outer_radius_mm=39.0, base_height_mm=16.0, cord_width_mm=7.0)
+    with pytest.raises(ValueError, match="cord_width_mm"):
+        cad_lib.led_lamp_kit_001_well(outer_radius_mm=39.0, base_height_mm=16.0, cord_diameter_mm=8.0, cord_width_mm=7.4)
+    with pytest.raises(ValueError, match="floor_thickness_mm"):
+        cad_lib.led_lamp_kit_001_well(outer_radius_mm=39.0, base_height_mm=16.0, floor_thickness_mm=1.0)
+    with pytest.raises(ValueError, match="pinching the cable"):
+        cad_lib.led_lamp_kit_001_well(
+            outer_radius_mm=39.0,
+            base_height_mm=16.0,
+            floor_thickness_mm=2.0,
+            mating_shelf_z_mm=5.5,
+            min_cord_headroom_mm=5.0,
+        )
+
+    # Valid open_top well cuts cleanly through a 78mm x 16mm base cylinder with 0.0 roof above the cord slot
+    res = cad_lib.led_lamp_kit_001_well(
+        base_height_mm=16.0,
+        outer_radius_mm=39.0,
+        cord_width_mm=7.4,
+        cord_angle_deg=90.0,
+        floor_thickness_mm=2.0,
+        mating_shelf_z_mm=12.0,
+    )
+    cutter, meta = res["cutter"], res["meta"]
+    assert meta["channel_mode"] == "open_top"
+    assert meta["cord_headroom_mm"] == pytest.approx(6.0, abs=1e-6)
+
+    base = m3d.Manifold.cylinder(16.0, 39.0, 39.0, 64) - cutter
+    assert len(base.decompose()) == 1
+    # Verify open-top drop-in cord slot at +Y (angle=90deg): completely open from Z=2.5 up to Z=16.0!
+    probe_slot = m3d.Manifold.cube((4.0, 6.0, 13.0), center=True).translate((0.0, 35.0, 9.5))
+    assert (base ^ probe_slot).volume() == 0.0
+    # Solid floor remains underneath the cord slot (Z=0..2.0)
+    probe_floor = m3d.Manifold.cube((4.0, 6.0, 1.5), center=True).translate((0.0, 35.0, 1.0))
+    assert (base ^ probe_floor).volume() == pytest.approx(36.0, abs=0.2)
+
+    # And the CAD cord_tunnel gate must PASS this open-top base!
+    stl = tmp_path / "open_top_lamp_base.stl"
+    cad_lib.manifold_to_stl(base, stl)
+    rcpt = bambu_cad_preview.inspect_cad(
+        stl,
+        hardware=["led_lamp_kit_001_rgb"],
+        render_png=False,
+        receipt_path=tmp_path / "lamp_rcpt.json",
+    )
+    assert rcpt["verdict"] == "PASS", rcpt["blockers"]
+    assert not any(f["rule"] == "cord_tunnel" for f in rcpt["findings"])
+

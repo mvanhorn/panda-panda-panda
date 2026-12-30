@@ -155,9 +155,19 @@ HARDWARE_CATALOG: Dict[str, Dict[str, Any]] = {
             "measure_before_print": True,
             "puck_diameter_mm": 59.5,
             "puck_height_mm": 8.5,
-            "socket_diameter_mm": 60.2,
-            "usb_cord_notch_mm": [6.5, 6.5],
+            "socket_diameter_mm": 60.4,
+            "usb_cord_notch_mm": [7.4, 10.0],
+            "cord_channel_mode": "open_top",
+            "forbid_closed_cord_tunnel": True,
+            "min_cord_headroom_mm": 5.0,
             "diffuser_face_mm": [1.2, 2.0],
+            "note": (
+                "Verified on hardware: 60.4 mm well fits the 59.5 mm puck cleanly. "
+                "The braided USB cord is permanently attached to the puck with both a USB-A plug "
+                "and a bulky inline switch box, so cut an open-top drop-in channel (>=7.4 mm wide, "
+                "open all the way through the top rim) rather than a closed tunnel, leaving >=5 mm "
+                "headroom beneath any mating shade/cone ring."
+            ),
         },
         "ideas": [
             "Backlit stained-glass pet or family HueForge nightlight",
