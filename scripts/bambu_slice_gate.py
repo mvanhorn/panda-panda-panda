@@ -9,6 +9,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import subprocess
 import sys
 import time
@@ -148,6 +149,9 @@ def _extract_waste_and_cost(
         "waste_ratio_pct": None,
         "estimated_filament_cost_usd": None,
         "cost_source": "unavailable",
+        "support_evidence": "unavailable",
+        "support_toolpaths_present": None,
+        "support_g": None,
     }
     if not exported_3mf.is_file():
         return unavailable
@@ -159,11 +163,14 @@ def _extract_waste_and_cost(
     abs_e = 0.0
     in_flush = False
     in_tower = False
+    in_support = False
     active_tool = 0
     flush_mm_by_tool: Dict[int, float] = {}
     tower_mm_by_tool: Dict[int, float] = {}
+    support_mm_by_tool: Dict[int, float] = {}
     total_mm_by_tool: Dict[int, float] = {}
     has_ext_moves = False
+    has_support_ext = False
     est_cost: Optional[float] = None
     cost_source = "unavailable"
 
@@ -260,9 +267,13 @@ def _extract_waste_and_cost(
                             in_flush = True
                         elif line == "; FLUSH_END":
                             in_flush = False
-                        elif line.startswith("; FEATURE:"):
-                            feat = line.split(":", 1)[1].strip().lower()
-                            in_tower = feat == "prime tower"
+                        else:
+                            comment_body = line.lstrip("; \t")
+                            upper_body = comment_body.upper()
+                            if upper_body.startswith("FEATURE:") or upper_body.startswith("TYPE:"):
+                                feat = comment_body.split(":", 1)[1].strip().lower()
+                                in_tower = feat == "prime tower"
+                                in_support = feat.startswith("support")
                         continue
 
                     code = line.split(";", 1)[0].strip()
@@ -310,6 +321,12 @@ def _extract_waste_and_cost(
                                     flush_mm_by_tool[active_tool] = flush_mm_by_tool.get(active_tool, 0.0) + delta
                                 elif in_tower:
                                     tower_mm_by_tool[active_tool] = tower_mm_by_tool.get(active_tool, 0.0) + delta
+                                elif in_support:
+                                    # Count only printing extrusion moves (with XY travel and positive E);
+                                    # ignore retractions (delta < 0) and standalone E-only priming moves.
+                                    if delta > 0.0 and re.search(r"(?:^|\s)[XY][-+]?\d", m_mv.group(1), re.IGNORECASE):
+                                        has_support_ext = True
+                                        support_mm_by_tool[active_tool] = support_mm_by_tool.get(active_tool, 0.0) + delta
     except (zipfile.BadZipFile, OSError):
         return unavailable
 
@@ -333,6 +350,8 @@ def _extract_waste_and_cost(
 
     flush_g = _sum_tool_grams(flush_mm_by_tool)
     tower_g = _sum_tool_grams(tower_mm_by_tool)
+    support_g = _sum_tool_grams(support_mm_by_tool)
+    support_present = bool(has_support_ext and any(v > 0.0 for v in support_mm_by_tool.values()))
     parsed_total_g = _sum_tool_grams(total_mm_by_tool)
     eff_total_g = round(float(total_weight_g), 2) if isinstance(total_weight_g, (int, float)) and total_weight_g > 0 else parsed_total_g
     waste_g = round(min(eff_total_g, flush_g + tower_g), 2)
@@ -350,7 +369,27 @@ def _extract_waste_and_cost(
         "waste_ratio_pct": ratio,
         "estimated_filament_cost_usd": est_cost,
         "cost_source": cost_source,
+        "support_evidence": "gcode",
+        "support_toolpaths_present": support_present,
+        "support_g": support_g,
     }
+
+
+def _input_support_requested(input_3mf: Path) -> bool:
+    """Read enable_support from an input .3mf's Metadata/project_settings.config."""
+    if not input_3mf.is_file():
+        return False
+    try:
+        with zipfile.ZipFile(input_3mf, "r") as zf:
+            if "Metadata/project_settings.config" not in zf.namelist():
+                return False
+            proj = json.loads(zf.read("Metadata/project_settings.config").decode("utf-8"))
+            raw = proj.get("enable_support", "0")
+            if isinstance(raw, list):
+                raw = raw[0] if raw else "0"
+            return str(raw).strip().lower() in ("1", "true")
+    except (zipfile.BadZipFile, OSError, json.JSONDecodeError, UnicodeDecodeError):
+        return False
 
 
 def _extract_slice_info_metrics(exported_3mf: Path, plate_index: Optional[int] = None) -> Dict[str, Any]:
@@ -985,6 +1024,21 @@ def run_slice_gate(
     else:
         plate_objects = []
         waste_and_cost = _extract_waste_and_cost(Path(""), plate_index=resolved_plate, total_weight_g=None)
+
+    support_requested = _input_support_requested(input_path)
+    support_evidence = waste_and_cost.get("support_evidence", "unavailable")
+    support_present = waste_and_cost.get("support_toolpaths_present")
+    support_g = waste_and_cost.get("support_g")
+    slice_summary["support_requested"] = support_requested
+    slice_summary["support_evidence"] = support_evidence
+    slice_summary["support_toolpaths_present"] = support_present
+    slice_summary["support_g"] = support_g
+    if slice_succeeded and support_requested and support_evidence == "gcode" and not support_present:
+        advisories.append(
+            "Support was enabled in project settings (enable_support=1), but Bambu Studio generated 0 g of "
+            "support toolpaths in the sliced G-code; verify overhang coverage in Bambu Studio Preview or lower "
+            "support_threshold_angle if cantilevered limbs or arches need support."
+        )
 
     runway_report: Optional[Dict[str, Any]] = None
     if (check_runway or status_file) and result_json_path.is_file():

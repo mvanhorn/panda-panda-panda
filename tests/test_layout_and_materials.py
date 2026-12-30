@@ -603,3 +603,191 @@ def test_greptile_pr23_orient_rejects_unresolved_refs_and_applies_z90_for_swappe
     with pytest.raises(ValueError, match="Unresolved 3MF references"):
         bambu_cad_preview.score_orientations(broken_3mf)
 
+
+def test_pla_glow_and_translucent_presets_and_slot_scoped_ams_sync(tmp_path: Path) -> None:
+    stl = _write_box_stl(tmp_path / "part.stl", 20.0, 20.0, 10.0)
+
+    # 1. Exact Studio-verified Bambu PLA Glow & Translucent suffix + temps + MVS + HRC + filament_id on P2S, P1S, H2C, X2D
+    expected_translucent_suffix = {
+        "p2s": "Bambu PLA Translucent @BBL P2S 0.4 nozzle",
+        "p1s": "Bambu PLA Translucent @BBL X1C",
+        "h2c": "Bambu PLA Translucent @BBL H2C",
+        "x2d": "Bambu PLA Translucent @BBL X2D 0.4 nozzle",
+    }
+    expected_glow_suffix = {
+        "p2s": "Bambu PLA Glow @BBL P2S",
+        "p1s": "Bambu PLA Glow @BBL X1C",
+        "h2c": "Bambu PLA Glow @BBL H2C 0.4 nozzle",
+        "x2d": "Bambu PLA Glow @BBL X2D 0.4 nozzle",
+    }
+    for printer in ("p2s", "p1s", "h2c", "x2d"):
+        man = tmp_path / f"{printer}_subbrands.json"
+        man.write_text(
+            json.dumps(
+                {
+                    "printer": printer,
+                    "slot_materials": {"1": "pla-translucent", "2": "pla-glow"},
+                    "objects": [
+                        {
+                            "name": "part",
+                            "parts": [
+                                {"name": "a", "source": str(stl), "extruder": 1},
+                                {"name": "b", "source": str(stl), "extruder": 2},
+                            ],
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        out = tmp_path / f"{printer}_subbrands.3mf"
+        bambu_3mf_pack.pack_from_manifest(man, out)
+        with zipfile.ZipFile(out, "r") as zf:
+            proj = json.loads(zf.read("Metadata/project_settings.config").decode("utf-8"))
+        assert proj["filament_settings_id"][0] == expected_translucent_suffix[printer]
+        assert proj["filament_settings_id"][1] == expected_glow_suffix[printer]
+        assert proj["filament_ids"][0] == "GFA17"
+        assert proj["filament_ids"][1] == "GFA12"
+        n_fil = len(proj["filament_colour"])
+        mvs = proj["filament_max_volumetric_speed"]
+        mvs_stride = len(mvs) // n_fil
+        assert mvs[0] == "12"
+        assert mvs[mvs_stride] == "18"
+        hrc = proj["required_nozzle_HRC"]
+        hrc_stride = len(hrc) // n_fil
+        assert hrc[hrc_stride] == "40"
+
+    # 2. Abrasive PLA Glow must be blocked on 0.2mm nozzles in BOTH pack and audit_3mf!
+    man_02 = tmp_path / "h2c_02_glow.json"
+    man_02.write_text(
+        json.dumps(
+            {
+                "printer": "h2c",
+                "nozzle": "0.2",
+                "objects": [{"name": "part", "parts": [{"name": "p", "source": str(stl), "extruder": 1}]}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Abrasive fiber/filled filament.*0.2 mm nozzle"):
+        bambu_3mf_pack.pack_from_manifest(man_02, tmp_path / "blocked_glow.3mf", material="pla-glow")
+
+    # Also test audit_3mf catches PLA Glow on a 0.2mm nozzle even when filament_type is "PLA"
+    out_h2c_02 = tmp_path / "h2c_02_pla.3mf"
+    bambu_3mf_pack.pack_from_manifest(man_02, out_h2c_02, material="pla")
+    mutated_02 = tmp_path / "mutated_glow_02.3mf"
+    with zipfile.ZipFile(out_h2c_02, "r") as zin, zipfile.ZipFile(mutated_02, "w", zipfile.ZIP_DEFLATED) as zout:
+        for item in zin.infolist():
+            data = zin.read(item.filename)
+            if item.filename == "Metadata/project_settings.config":
+                cfg = json.loads(data.decode("utf-8"))
+                cfg["filament_settings_id"][0] = "Bambu PLA Glow @BBL H2C 0.4 nozzle"
+                data = json.dumps(cfg).encode("utf-8")
+            zout.writestr(item, data)
+    audit_res = bambu_3mf_pack.audit_3mf(mutated_02)
+    assert audit_res["verdict"] == "BLOCKED"
+    assert any("abrasive" in e.lower() for e in audit_res["errors"])
+
+    # 3. Live AMS sub-brand sync is slot-scoped (preserves untouched A1 65C bed & P1S 0.985 flow!) and explicit overrides win
+    ams_status_a1 = {
+        "printer": {"model": "N2S"},
+        "ams_slots": [
+            {"slot": 1, "present": True, "hex": "#009FA1", "type": "PLA", "sub_brand": "PLA Translucent", "needs_manual_assignment": False, "slot_assignment_source": "rfid"},
+            {"slot": 2, "present": True, "hex": "#FFFFFF", "type": "PLA", "sub_brand": "PLA Basic", "needs_manual_assignment": False, "slot_assignment_source": "rfid"},
+            {"slot": 3, "present": True, "hex": "#A1FFAC", "type": "PLA", "sub_brand": "PLA Glow", "needs_manual_assignment": False, "slot_assignment_source": "rfid"},
+            {"slot": 4, "present": True, "hex": "#000000", "type": "PLA", "sub_brand": "PLA Basic", "needs_manual_assignment": False, "slot_assignment_source": "rfid"},
+        ],
+    }
+    man_a1 = tmp_path / "a1_sync.json"
+    man_a1.write_text(
+        json.dumps(
+            {
+                "printer": "a1",
+                "slot_materials": {"3": "pla-matte"},  # explicit override beats AMS PLA Glow on slot 3!
+                "objects": [
+                    {
+                        "name": "part",
+                        "parts": [
+                            {"name": "p1", "source": str(stl), "extruder": 1},
+                            {"name": "p2", "source": str(stl), "extruder": 2},
+                            {"name": "p3", "source": str(stl), "extruder": 3},
+                        ],
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    out_a1 = tmp_path / "a1_synced.3mf"
+    res_a1 = bambu_3mf_pack.pack_from_manifest(man_a1, out_a1, ams_status=ams_status_a1)
+    assert res_a1["filament_subbrands_synced"] == {"1": "pla-translucent"}
+    with zipfile.ZipFile(out_a1, "r") as zf:
+        proj_a1 = json.loads(zf.read("Metadata/project_settings.config").decode("utf-8"))
+    # Slot 1 got AMS Translucent (keeping A1's 65C PLA bed!); Slot 2 stayed untouched A1 PLA Basic template (65C bed!); Slot 3 kept explicit Matte override!
+    assert "Bambu PLA Translucent" in proj_a1["filament_settings_id"][0]
+    assert proj_a1["textured_plate_temp"][0] == "65"
+    assert proj_a1["textured_plate_temp"][1] == "65"
+    assert "Bambu PLA Matte" in proj_a1["filament_settings_id"][2]
+
+    # 4. Codex review regressions:
+    # (a) P2S PETG-CF resolves to installed "Bambu PETG-CF @BBL P2S 0.4 nozzle" with GFG50 & HRC 40
+    man_petgcf = tmp_path / "p2s_petgcf.json"
+    man_petgcf.write_text(
+        json.dumps({"printer": "p2s", "objects": [{"name": "part", "parts": [{"name": "p", "source": str(stl), "extruder": 1}]}]}),
+        encoding="utf-8",
+    )
+    out_petgcf = tmp_path / "p2s_petgcf.3mf"
+    bambu_3mf_pack.pack_from_manifest(man_petgcf, out_petgcf, material="petg-cf")
+    with zipfile.ZipFile(out_petgcf, "r") as zf:
+        proj_pcf = json.loads(zf.read("Metadata/project_settings.config").decode("utf-8"))
+    assert proj_pcf["filament_settings_id"][0] == "Bambu PETG-CF @BBL P2S 0.4 nozzle"
+    assert proj_pcf["filament_ids"][0] == "GFG50"
+    assert proj_pcf["required_nozzle_HRC"][0] == "40"
+
+    # (b) H2C 0.2mm Translucent gets exact Studio 230C and 1 mm3/s
+    out_h2c_02_tr = tmp_path / "h2c_02_translucent.3mf"
+    bambu_3mf_pack.pack_from_manifest(man_02, out_h2c_02_tr, material="pla-translucent")
+    with zipfile.ZipFile(out_h2c_02_tr, "r") as zf:
+        proj_tr = json.loads(zf.read("Metadata/project_settings.config").decode("utf-8"))
+    assert proj_tr["nozzle_temperature"][0] == "230"
+    assert proj_tr["filament_max_volumetric_speed"][0] == "1"
+
+    # (c) Shared single-entry filament_settings_id blocks slot 2 abrasive Glow on 0.2mm nozzle in audit_3mf
+    man_h2c_s2 = tmp_path / "h2c_02_slot2.json"
+    man_h2c_s2.write_text(
+        json.dumps({"printer": "h2c", "nozzle": "0.2", "objects": [{"name": "part", "parts": [{"name": "p", "source": str(stl), "extruder": 2}]}]}),
+        encoding="utf-8",
+    )
+    out_h2c_s2 = tmp_path / "h2c_02_s2.3mf"
+    bambu_3mf_pack.pack_from_manifest(man_h2c_s2, out_h2c_s2, material="pla")
+    shared_glow_3mf = tmp_path / "h2c_02_shared_glow.3mf"
+    with zipfile.ZipFile(out_h2c_s2, "r") as zin, zipfile.ZipFile(shared_glow_3mf, "w", zipfile.ZIP_DEFLATED) as zout:
+        for item in zin.infolist():
+            data = zin.read(item.filename)
+            if item.filename == "Metadata/project_settings.config":
+                cfg = json.loads(data.decode("utf-8"))
+                cfg["filament_settings_id"] = ["Bambu PLA Glow @BBL H2C 0.4 nozzle"]
+                data = json.dumps(cfg).encode("utf-8")
+            zout.writestr(item, data)
+    audit_shared = bambu_3mf_pack.audit_3mf(shared_glow_3mf)
+    assert audit_shared["verdict"] == "BLOCKED"
+    assert any("abrasive" in e.lower() for e in audit_shared["errors"])
+
+    # (d) Unverified manual AMS slot with stale ABS sub_brand is NOT auto-synced, and explicit --material pla beats AMS
+    ams_manual_stale = {
+        "printer": {"model": "N2S"},
+        "ams_slots": [
+            {"slot": 1, "present": True, "hex": "#FFFFFF", "type": "PLA", "sub_brand": "ABS", "rfid_verified": False, "needs_manual_assignment": False, "slot_assignment_source": "manual"},
+            {"slot": 2, "present": True, "hex": "#009FA1", "type": "PLA", "sub_brand": "PLA Translucent", "rfid_verified": True, "needs_manual_assignment": False, "slot_assignment_source": "rfid"},
+        ],
+    }
+    man_stale = tmp_path / "a1_stale.json"
+    man_stale.write_text(
+        json.dumps({"printer": "a1", "objects": [{"name": "part", "parts": [{"name": "p1", "source": str(stl), "extruder": 1}, {"name": "p2", "source": str(stl), "extruder": 2}]}]}),
+        encoding="utf-8",
+    )
+    res_stale = bambu_3mf_pack.pack_from_manifest(man_stale, tmp_path / "a1_stale.3mf", ams_status=ams_manual_stale)
+    assert res_stale["filament_subbrands_synced"] == {"2": "pla-translucent"}
+    res_explicit_pla = bambu_3mf_pack.pack_from_manifest(man_stale, tmp_path / "a1_explicit_pla.3mf", material="pla", ams_status=ams_manual_stale)
+    assert res_explicit_pla["filament_subbrands_synced"] == {}
+

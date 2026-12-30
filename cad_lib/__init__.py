@@ -7,6 +7,7 @@ from .fasteners import counterbore, fastener_hole, horizontal_hole, nut_pocket
 from .hardware import (
     flat_inlay_pocket_on_cylinder,
     keyhole_hanger,
+    led_lamp_kit_001_well,
     magnet_pocket,
     mx_switch_cutout,
     radial_magnet_pocket,
@@ -27,6 +28,7 @@ __all__ = [
     "flat_inlay_pocket_on_cylinder",
     "windup_walker_cavity",
     "keyhole_hanger",
+    "led_lamp_kit_001_well",
     "mx_switch_cutout",
     "scaled_with_preserved_hardware",
     "snap_arm",

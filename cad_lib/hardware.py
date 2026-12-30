@@ -785,3 +785,128 @@ def scaled_with_preserved_hardware(
 
     return result, sorted(set(pause_heights))
 
+
+def led_lamp_kit_001_well(
+    outer_radius_mm: float,
+    base_height_mm: float,
+    *,
+    puck_diameter_mm: float = 59.5,
+    puck_height_mm: float = 8.5,
+    puck_clearance_mm: float = 0.9,
+    floor_thickness_mm: float = 2.5,
+    cord_width_mm: float = 7.4,
+    cord_diameter_mm: float = 4.0,
+    cord_angle_deg: float = 90.0,
+    channel_mode: str = "open_top",
+    mating_shelf_z_mm: Optional[float] = None,
+    min_cord_headroom_mm: float = 5.0,
+    center: Tuple[float, float] = (0.0, 0.0),
+    segments: int = 72,
+) -> Dict[str, Any]:
+    """Open-top drop-in puck well and rear cord slot for Bambu / BambooSegD LED Lamp Kit 001.
+
+    The LED puck has a permanently attached braided USB cord with both a USB-A plug and a bulky
+    inline dimmer/switch box, so neither end can pass through a closed horizontal tunnel. This
+    helper enforces an open-top drop-in channel cut cleanly through the top rim and validates
+    vertical headroom beneath any mating shade/cone shelf.
+    """
+    mode = str(channel_mode or "").strip().lower()
+    if mode != "open_top":
+        raise ValueError(
+            f"Unsupported channel_mode={channel_mode!r}; LED Lamp Kit 001 requires 'open_top' "
+            "drop-in cord routing (closed tunnels block the permanently attached USB-A plug and "
+            "inline switch box, and top-loading bases with an open-bottom slot still leave a solid rim overhead)."
+        )
+
+    vals = {
+        "outer_radius_mm": float(outer_radius_mm),
+        "base_height_mm": float(base_height_mm),
+        "puck_diameter_mm": float(puck_diameter_mm),
+        "puck_height_mm": float(puck_height_mm),
+        "puck_clearance_mm": float(puck_clearance_mm),
+        "floor_thickness_mm": float(floor_thickness_mm),
+        "cord_width_mm": float(cord_width_mm),
+        "cord_diameter_mm": float(cord_diameter_mm),
+        "cord_angle_deg": float(cord_angle_deg),
+        "min_cord_headroom_mm": float(min_cord_headroom_mm),
+    }
+    for k, v in vals.items():
+        if not math.isfinite(v):
+            raise ValueError(f"{k} must be finite, got {v!r}")
+
+    well_diameter = vals["puck_diameter_mm"] + vals["puck_clearance_mm"]
+    well_r = well_diameter / 2.0
+    if vals["puck_diameter_mm"] <= 0.0 or vals["puck_clearance_mm"] < 0.0:
+        raise ValueError("puck_diameter_mm must be > 0 and puck_clearance_mm must be >= 0.")
+    if vals["outer_radius_mm"] <= well_r + 2.0:
+        raise ValueError(
+            f"outer_radius_mm ({vals['outer_radius_mm']:.2f}mm) must exceed puck well radius "
+            f"({well_r:.2f}mm) by at least 2.0mm for a structural rim."
+        )
+    if vals["floor_thickness_mm"] < 1.6:
+        raise ValueError(f"floor_thickness_mm must be >= 1.6mm for a solid flat base floor, got {vals['floor_thickness_mm']:.2f}mm.")
+    if vals["cord_diameter_mm"] <= 0.0:
+        raise ValueError(f"cord_diameter_mm must be > 0, got {vals['cord_diameter_mm']:.2f}mm.")
+    min_cord_width = max(7.4, vals["cord_diameter_mm"] + 1.5)
+    if vals["cord_width_mm"] + 1e-6 < min_cord_width:
+        raise ValueError(
+            f"cord_width_mm ({vals['cord_width_mm']:.2f}mm) must be >= {min_cord_width:.2f}mm "
+            f"(>= 7.4mm and cord_diameter_mm + 1.5mm clearance for {vals['cord_diameter_mm']:.1f}mm cord)."
+        )
+    if vals["base_height_mm"] < vals["floor_thickness_mm"] + vals["puck_height_mm"] + 0.5:
+        raise ValueError(
+            f"base_height_mm ({vals['base_height_mm']:.2f}mm) is too shallow for floor "
+            f"({vals['floor_thickness_mm']:.2f}mm) + puck ({vals['puck_height_mm']:.2f}mm) + 0.5mm margin."
+        )
+    if segments < 24:
+        raise ValueError(f"segments must be >= 24, got {segments!r}")
+
+    cord_top_z = vals["floor_thickness_mm"] + vals["cord_diameter_mm"]
+    cord_headroom_mm: Optional[float] = None
+    if mating_shelf_z_mm is not None:
+        shelf_z = float(mating_shelf_z_mm)
+        if not math.isfinite(shelf_z):
+            raise ValueError(f"mating_shelf_z_mm must be finite, got {mating_shelf_z_mm!r}")
+        cord_headroom_mm = round(shelf_z - cord_top_z, 3)
+        if cord_headroom_mm + 1e-6 < vals["min_cord_headroom_mm"]:
+            raise ValueError(
+                f"Mating shelf at Z={shelf_z:.2f}mm leaves only {cord_headroom_mm:.2f}mm above the "
+                f"{vals['cord_diameter_mm']:.1f}mm cord (floor {vals['floor_thickness_mm']:.2f}mm); "
+                f"need >= {vals['min_cord_headroom_mm']:.2f}mm to avoid pinching the cable."
+            )
+
+    cx, cy = float(center[0]), float(center[1])
+    if not (math.isfinite(cx) and math.isfinite(cy)):
+        raise ValueError(f"center coordinates must be finite, got {center!r}")
+
+    cut_height = vals["base_height_mm"] - vals["floor_thickness_mm"] + 4.0
+    puck_well = m3d.Manifold.cylinder(cut_height, well_r, well_r, int(segments)).translate(
+        (0.0, 0.0, vals["floor_thickness_mm"])
+    )
+
+    # Radial slot starts 4.0 mm inside the puck well and exits 4.0 mm past outer_radius_mm, open cleanly through top
+    slot_r_start = max(0.0, well_r - 4.0)
+    slot_len = (vals["outer_radius_mm"] + 4.0) - slot_r_start
+    cord_slot = (
+        m3d.Manifold.cube((slot_len, vals["cord_width_mm"], cut_height), center=False)
+        .translate((slot_r_start, -vals["cord_width_mm"] / 2.0, vals["floor_thickness_mm"]))
+        .rotate((0.0, 0.0, vals["cord_angle_deg"]))
+    )
+
+    cutter = (puck_well + cord_slot).translate((cx, cy, 0.0))
+    return {
+        "cutter": cutter,
+        "meta": {
+            "hardware_id": "led_lamp_kit_001_rgb",
+            "channel_mode": "open_top",
+            "well_diameter_mm": round(well_diameter, 3),
+            "floor_z_mm": round(vals["floor_thickness_mm"], 3),
+            "puck_top_z_mm": round(vals["floor_thickness_mm"] + vals["puck_height_mm"], 3),
+            "cord_width_mm": round(vals["cord_width_mm"], 3),
+            "cord_angle_deg": round(vals["cord_angle_deg"], 3),
+            "cord_headroom_mm": cord_headroom_mm,
+            "open_through_top": True,
+        },
+    }
+
+

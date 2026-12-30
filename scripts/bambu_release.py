@@ -31,6 +31,7 @@ import xml.etree.ElementTree as ET
 import zipfile
 
 import bambu_3mf_pack as pack
+import bambu_cad_preview as cad_preview
 import bambu_hardware as hardware
 import bambu_preflight as preflight
 import bambu_prepare as prepare
@@ -242,10 +243,28 @@ def _archive(run, plate, sliced, preview, status):
     cost = gate._extract_waste_and_cost(sliced, 1, metrics['weight_g'], required_g)
     if not cost['cost_available']:
         cost['cost_source'] = 'unknown'
+    small_parts = []
+    try:
+        scene = cad_preview._load_scene(sliced)
+        for i, obj in enumerate(scene.get("objects") or []):
+            verts = [v for p in (obj.get("parts") or []) for v in (p.get("verts") or [])]
+            if not verts:
+                continue
+            xs = [float(v[0]) for v in verts]
+            ys = [float(v[1]) for v in verts]
+            zs = [float(v[2]) for v in verts]
+            size_mm = (max(xs) - min(xs), max(ys) - min(ys), max(zs) - min(zs))
+            if cad_preview.is_tiny_loose_part(size_mm):
+                small_parts.append({
+                    "name": str(obj.get("name") or f"object_{i + 1}"),
+                    "size_mm": [round(v, 2) for v in size_mm],
+                })
+    except Exception:
+        small_parts = []
     return dict(metrics, instances=names, sliced=str(sliced), sliced_sha256=gate.sha256_file(sliced), preview=str(preview),
                 preview_sha256=gate.sha256_file(preview), pauses_mm=pauses, slot_map=rows, waste_and_cost=cost,
                 supports=settings.get('enable_support'), brim_type=settings.get('brim_type'),
-                brim_width=settings.get('brim_width'))
+                brim_width=settings.get('brim_width'), small_parts=small_parts)
 
 
 def check_final_plate(attempt_id, path):
