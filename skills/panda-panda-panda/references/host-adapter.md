@@ -42,20 +42,22 @@ When the user approves printing and `cua-driver` is installed on macOS, drive Ba
 4. Drive Bambu Studio strictly with `delivery_mode: "background"` — never steal foreground focus or use screen-hijacking computer-use tools. Because Bambu Studio's custom toolbar and dialog controls often omit standard macOS AX buttons, never hardcode monitor-specific coordinates:
    - Capture a fresh window screenshot via `cua-driver call get_window_state '{"session":"<label>","pid":<pid>,"window_id":<wid>,"include_screenshot":true,"include_accessibility_tree":false}'`.
    - Decode `screenshot_png_b64`, visually inspect the PNG, and measure button centers in that screenshot's exact pixel dimensions (`screenshot_width x screenshot_height`) before clicking `Device`, Play, `Preview`, `Slice plate`, `Print plate`, and `Send`.
-5. **Automated live build-plate camera check (`Device` tab):**
-   - Always check the `Device` tab camera autonomously in background mode before sending.
-   - If the stream panel shows a stale `Non-live image` placeholder, click the Play icon inside the camera frame via `cua-driver`, wait ~3-4 seconds, capture a fresh screenshot, and visually verify an empty build plate.
-   - Only pause and ask the user if the camera stream fails to connect or the bed still has parts/obstructions on it.
+5. **Pin the target printer first (`Device` tab), then verify live empty bed and missed-RFID AMS slots:**
+   - Pin all `bambu_preflight.py status` and `runway` calls to the exact target printer (`--host "$BAMBU_HOST"` when multiple printers are on the LAN) and verify `printer.name` and `printer.profile`.
+   - Open the `Device` tab in Bambu Studio and **select and verify the exact target printer name in the top-left device selector FIRST** before checking its camera or editing its AMS slots so checks can never inspect one printer and send to another.
+   - Check the selected printer's camera autonomously in background mode before sending. If the stream panel shows a stale `Non-live image` placeholder, click the Play icon inside the camera frame via `cua-driver`, wait ~3-4 seconds, capture a fresh screenshot, and visually verify an empty build plate. Only pause and ask the user if the camera stream fails to connect or the bed still has parts/obstructions on it.
 6. **Automated background `Device`-tab AMS assignment for missed-RFID / non-Bambu spools:**
    - If `bambu_preflight.py status` reports `present: true` with `needs_manual_assignment: true` (or the Send dialog hides a required slot and remaps a color onto the wrong spool), widen the Bambu Studio window (e.g., `1580 x 900`) so all 4 AMS slots (`A1`-`A4`) render without horizontal scrolling.
-   - On the `Device` tab, click the `?` / pencil Edit icon on the unassigned slot, select `System presets -> Bambu Lab -> <matching material>`, pick the matching color swatch, and click `Confirm`.
-7. **Zero-warning GUI slice verification (`Preview` tab):**
+   - On the verified target printer's `Device` tab, click the `?` / pencil Edit icon on the unassigned slot, select `System presets -> Bambu Lab -> <matching material>`, pick the matching color swatch, and click `Confirm`.
+   - Re-fetch fresh live `bambu_preflight.py status` (pinned to that same printer) and verify `bambu_preflight.py runway` returns `PROCEED` before proceeding to `Send`.
+7. **Zero-warning GUI slice and insert-pause verification (`Preview` tab):**
    - Click `Slice plate` and inspect the post-slice `Preview` screenshot before clicking `Print plate`.
    - Confirm `Slice ok.` with zero orange warning popups and verify that time and per-slot filament grams match the CLI slice gate.
    - Whenever the plate requires supports, verify on the `Support` tab that `Enable support` is checked (matching `tree(auto)` / `On build plate only` as packed) and that the `Support` column in Slicing Result is `> 0 g`.
+   - Whenever the plate has `--pause-z` hardware inserts or belongs to an imported Panda candidate (`$ATTEMPT`), export the GUI-sliced plate separately (`File -> Export -> Export plate sliced file...` -> `$PPP_RUN_DIR/final.gcode.3mf`, never overwriting the original review archive) and verify executable insert pause heights before clicking `Send`: run `bambu_guide.py attempt "$ATTEMPT" --final-plate "$PPP_RUN_DIR/final.gcode.3mf" --out-html "$PPP_RUN_DIR/final.html" --check` for imported candidates (which enforces `bambu_release.check_final_plate` against accepted pause heights and settings) or `bambu_guide.py inspect-steps --input "$PPP_RUN_DIR/final.gcode.3mf"` for standalone pause plates. Use that checked final archive for the post-print guide and tracking instead of `$PACKED_3MF`.
 8. **Send dialog verification and live `RUNNING` confirmation:**
-   - Click `Print plate`, locate the `Send print job` dialog window via `list_windows`, capture its screenshot, and visually confirm: target printer name, installed nozzle diameter, plate type, and exact 1-to-1 AMS slot mapping (plus left/right nozzle assignment on H2D/H2D Pro/H2C/X2D).
-   - Click `Send` in background mode, then poll `bambu_preflight.py status` until `state` transitions to `PREPARE` or `RUNNING` with the expected job name and `print_error == 0`. Never report a print as started before live status confirms it, and never blindly click `Send` a second time if the outcome is uncertain (check live status first).
+   - Click `Print plate`, locate the `Send print job` dialog window via `list_windows`, capture its screenshot, and visually confirm: the exact same target printer name verified in Step 5, installed nozzle diameter, plate type, and exact 1-to-1 AMS slot mapping (plus left/right nozzle assignment on H2D/H2D Pro/H2C/X2D).
+   - Click `Send` in background mode, then poll `bambu_preflight.py status` (pinned to that same printer) until `state` transitions to `PREPARE` or `RUNNING` with the expected job name and `print_error == 0`. Never report a print as started before live status confirms it, and never blindly click `Send` a second time if the outcome is uncertain (check live status first).
 
 ## Manual Bambu Studio handoff fallback
 

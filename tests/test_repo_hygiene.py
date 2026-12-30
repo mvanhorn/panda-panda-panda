@@ -165,5 +165,9 @@ def test_skill_supports_autonomous_stealth_send_with_safety_gates() -> None:
     assert "Non-live image" in host_md
     assert "1-to-1 AMS slot mapping" in host_md
     assert "Manual Bambu Studio handoff fallback" in host_md
+    assert "select and verify the exact target printer name" in host_md
+    assert "bambu_guide.py attempt" in host_md
     assert "bambu_preflight.py status" in workflow_md
+    assert "bambu_release.py handoff" in workflow_md
+    assert "bambu_log.py track" in workflow_md
     assert "cua-driver" in workflow_md
