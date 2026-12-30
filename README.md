@@ -23,7 +23,7 @@ You describe what you want to make - a custom clicker plaque of your dog, a Grid
 - Runs automated FDM printability checks (watertight mesh, overhangs, thin walls, warp risk, cutter-corner keepout) and picks the best print orientation
 - Auto-arranges parts on the bed with real material presets (temps, speeds, cooling fans) across 12 Bambu Lab printers
 - Slices headlessly through Bambu Studio with zero warnings, calculates purge waste and dollar cost, and checks you have enough filament left on the spool
-- Hands the checked plate to you for final review and manual Send in Bambu Studio
+- Sends the checked plate silently in Bambu Studio via `cua-driver` once you approve (checking the live bed camera, zero-warning slice, support toolpaths, and 1-to-1 AMS mapping first, with manual handoff fallback when desktop control is unavailable)
 - Builds an animated assembly, insert or support-removal guide for the selected plate
 - Decodes cryptic Bambu HMS error codes, checks AMS humidity, and logs past prints so it remembers what worked and what failed
 
@@ -159,7 +159,7 @@ For a multi-part build, list every piece and count repeated parts. Locate matchi
 | Designing 3D parts | `build` | Builds HueForge reliefs or parametric CAD parts (Gridfinity, Multiboard, magnets, switches, joints) |
 | Bed layout & materials | `pack` | Auto-arranges parts on the plate, applies 18 real material profiles, sets `--pause-z`, and audits spacing |
 | Pre-print safety check | `slice` | Runs FDM physics checks, renders multi-angle PNGs, slices with zero warnings, checks cost and filament runway |
-| Printer handoff | `print` | Reviews the plate and insert counts. The operator checks the bed and AMS mapping and sends manually. |
+| Autonomous print & send | `print` | Verifies clear bed on live camera, slices and sends silently in Bambu Studio via `cua-driver` (manual handoff fallback if unavailable), confirms `RUNNING`, and generates post-print guides |
 | Post-print help | `guide` | Generates stop-motion assembly videos, support-removal GIFs, or offline 60fps WebGL2 guides |
 | Parts you have on hand | `hardware` | Tracks magnets, bearings, NFC tags, LED pucks, and motors in your local drawer and suggests builds |
 | Spools on your shelf | `spools` | Tracks off-printer spools, plans minimum AMS swaps (dual-nozzle aware), and flags low spools |
@@ -180,8 +180,8 @@ Panda Panda Panda turns those failures into automated checks before filament lea
    bambu_spools.py + hardware        bambu_measurements.py
             |                                 |
             v                                 v
-4. Review, guide & remember  <-   3. Orient, pack, lint & slice
-   bambu_release.py + Studio         bambu_3mf_pack.py (--auto-arrange, 18 materials)
+4. Send, guide & remember    <-   3. Orient, pack, lint & slice
+   cua-driver + Studio               bambu_3mf_pack.py (--auto-arrange, 18 materials)
    bambu_guide.py                    bambu_cad_preview.py (orient, FDM physics checks)
    bambu_log.py                      bambu_viewer.py + bambu_slice_gate.py
 ```
@@ -220,9 +220,9 @@ When a tight fit matters, `bambu_fit_test.py` generates a pure-stdlib binary STL
 
 `bambu_log.py` keeps local history at `~/.panda-panda-panda/print_log.json`. A `PROCEED` verdict checks the slice, not delivery. Use `track` to link a job to its final plate, `update-outcome` for progress, HMS recovery and outcomes, and `confirm-fit` after a physical test.
 
-### Operator review in Bambu Studio
+### Autonomous stealth sending in Bambu Studio (with manual fallback)
 
-For imported designs, follow [the import, preview, acceptance and release walkthrough](docs/claude-3d-builds.md). Check the final slice, pauses, device, idle state, alerts, empty bed, nozzle, AMS mapping and filament margin yourself. Only the operator clicks Send. After a re-slice, check the new archive and regenerate the guide with `bambu_guide.py attempt` rather than relying on the earlier instructions.
+Once you approve a build or ask to start printing, Panda Panda Panda drives Bambu Studio silently in the background via `cua-driver` (`delivery_mode: "background"`, zero focus steal): it checks live printer state and alerts, inspects a fresh `Device`-tab live camera frame to confirm an empty build plate, assigns missed-RFID slots in `Device` if needed, opens the packed `.3mf`, verifies a zero-warning slice with active supports when requested, checks the `Send print job` dialog for exact device/nozzle/1-to-1 AMS mapping, clicks `Send`, and confirms `PREPARE`/`RUNNING` telemetry before generating the post-print guide. On non-macOS hosts or whenever `cua-driver` is unavailable, the bed is occupied, or you prefer manual control, it falls back cleanly to manual Studio handoff (and for imported designs, follow [the import, preview, acceptance and release walkthrough](docs/claude-3d-builds.md)).
 
 ### Animated post-print assembly and disconnect guides
 
@@ -318,7 +318,7 @@ python3 scripts/bambu_log.py stats
 | Bambu CLI (from Printing Press) | Local LAN MQTT/FTPS printer telemetry, live AMS slot colors and grams, and runway checks | [mvanhorn/printing-press-library](https://github.com/mvanhorn/printing-press-library) (`bambu` / `bambu-pp-cli`) |
 | Bambu Studio | Desktop slicer and headless CLI (`--slice 0 --export-3mf`) | [bambulab.com/en/download/studio](https://bambulab.com/en/download/studio) |
 | Python 3.9+ | Runs all core scripts (`scripts/bambu_*.py`) with zero pip dependencies | System Python or Homebrew |
-| `cua-driver` (macOS, optional) | GUI tooling detected by `doctor`; not required to prepare or review plates | `cua-driver` CLI |
+| `cua-driver` (macOS, recommended) | Background Bambu Studio automation for live bed-camera checks, zero-focus-steal slicing, and autonomous sending (manual handoff fallback works without it) | `cua-driver` CLI |
 
 ### Optional 3D CAD authoring libraries
 

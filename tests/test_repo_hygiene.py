@@ -142,3 +142,32 @@ def test_readme_hardware_visuals_valid_jpeg() -> None:
         raw = p.read_bytes()
         assert raw[:3] == b"\xff\xd8\xff", f"{name} is not a JPEG image"
         assert len(raw) > 1024, f"{name} unexpectedly tiny"
+
+
+def test_skill_supports_autonomous_stealth_send_with_safety_gates() -> None:
+    skill_md = (REPO_ROOT / "skills" / "panda-panda-panda" / "SKILL.md").read_text(encoding="utf-8")
+    host_md = (REPO_ROOT / "skills" / "panda-panda-panda" / "references" / "host-adapter.md").read_text(encoding="utf-8")
+    workflow_md = (REPO_ROOT / "skills" / "panda-panda-panda" / "references" / "workflow.md").read_text(encoding="utf-8")
+
+    # Never revert back to blocking autonomous Send when the user approves printing.
+    for forbidden in (
+        "No automated Send adapter is supported",
+        "Neither a successful slice nor a chat message authorizes an agent to send",
+        "Leave the GUI and per-job approval to the operator, including when desktop control is available",
+    ):
+        assert forbidden not in skill_md, f"Unexpected manual-only lockout in SKILL.md: {forbidden!r}"
+        assert forbidden not in host_md, f"Unexpected manual-only lockout in host-adapter.md: {forbidden!r}"
+        assert forbidden not in workflow_md, f"Unexpected manual-only lockout in workflow.md: {forbidden!r}"
+
+    # Verify cua-driver is allowed and key autonomous send + safety gates are present.
+    assert "Bash(cua-driver *)" in skill_md
+    assert 'delivery_mode: "background"' in host_md
+    assert "Non-live image" in host_md
+    assert "1-to-1 AMS slot mapping" in host_md
+    assert "Manual Bambu Studio handoff fallback" in host_md
+    assert "select and verify the exact target printer name" in host_md
+    assert "bambu_guide.py attempt" in host_md
+    assert "bambu_preflight.py status" in workflow_md
+    assert "bambu_release.py handoff" in workflow_md
+    assert "bambu_log.py track" in workflow_md
+    assert "cua-driver" in workflow_md
