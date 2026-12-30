@@ -2741,12 +2741,16 @@ def _plate_steps(job: dict, plate: dict) -> List[dict]:
         steps.append(dict(kind="pause_insert", title=f"Pause at Z = {z:g} mm",
                           do=f"At the {z:g} mm pause, seat " + "; ".join(inserts) + ". Check orientation and clearance.",
                           avoid="Do not resume if any insert is missing or protrudes into the nozzle path."))
-    small_parts = plate.get("small_parts") or []
+    small_parts = plate.get("small_parts")
     if small_parts:
         sp_names = ", ".join(str(sp.get("name") if isinstance(sp, dict) else sp) for sp in small_parts[:6])
         steps.append(dict(kind="small_parts_keep", title=f"Collect & keep {len(small_parts)} small printed part(s)",
                           do=f"Before sweeping supports or brims off the plate, set aside small part(s): {sp_names}.",
                           avoid="Do not sweep small alignment dowels or pins into the trash with support scraps."))
+    elif small_parts is None and plate.get("small_parts_checked") is False:
+        steps.append(dict(kind="small_parts_keep", title="Check build plate for small loose parts",
+                          do="Model geometry was unavailable in the final archive; visually inspect the build plate and set aside any small dowels, pins, or trim pieces before sweeping supports or brims.",
+                          avoid="Do not sweep small printed parts into the trash with support scraps."))
     support = str(plate["supports"]).lower()
     if support not in ("0", "false"):
         title = "Remove supports" if support in ("1", "true") else "Check for supports in Studio"

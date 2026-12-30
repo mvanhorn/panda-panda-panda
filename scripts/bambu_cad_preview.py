@@ -1592,8 +1592,42 @@ def _check_fragile_swap_band(
         if vol <= 1e-3:
             continue
         slot_vols[slot] += vol
-        zs = [v[2] for v in verts]
-        slot_intervals[slot].append((min(zs), max(zs)))
+        # Split disconnected shells inside a single part mesh before recording Z ranges so one
+        # combined STL containing e.g. bottom + top accents does not synthesize an empty middle band.
+        wverts, wfaces = _weld_vertices(verts, faces, decimals=4)
+        v_adj: Dict[int, List[int]] = defaultdict(list)
+        for a, b, c in wfaces:
+            v_adj[a].append(b)
+            v_adj[a].append(c)
+            v_adj[b].append(a)
+            v_adj[b].append(c)
+            v_adj[c].append(a)
+            v_adj[c].append(b)
+        seen_v: set = set()
+        comp_recorded = False
+        for start_v in v_adj:
+            if start_v in seen_v:
+                continue
+            q_v = deque([start_v])
+            seen_v.add(start_v)
+            cz0 = wverts[start_v][2]
+            cz1 = cz0
+            while q_v:
+                u = q_v.popleft()
+                uz = wverts[u][2]
+                if uz < cz0:
+                    cz0 = uz
+                if uz > cz1:
+                    cz1 = uz
+                for nb in v_adj[u]:
+                    if nb not in seen_v:
+                        seen_v.add(nb)
+                        q_v.append(nb)
+            slot_intervals[slot].append((cz0, cz1))
+            comp_recorded = True
+        if not comp_recorded:
+            zs = [v[2] for v in verts]
+            slot_intervals[slot].append((min(zs), max(zs)))
         if slot not in by_slot_tris:
             by_slot_tris[slot] = (list(verts), list(faces))
         else:
@@ -1884,10 +1918,15 @@ def _load_3mf_scene(path: Path, apply_build_transform: bool = True) -> Dict[str,
                     palette[idx] = _hex_to_rgb(hex_color, DEFAULT_SLOT_RGB.get(idx, (180, 180, 180)))
                 raw_fsids = proj.get("filament_settings_id") or []
                 n_fil = len(colors) or len(raw_fsids)
-                if isinstance(raw_fsids, list) and n_fil > 0 and len(raw_fsids) >= n_fil and len(raw_fsids) % n_fil == 0:
-                    stride = len(raw_fsids) // n_fil
-                    for idx in range(1, n_fil + 1):
-                        slot_settings_ids[idx] = str(raw_fsids[(idx - 1) * stride] or "").strip()
+                if isinstance(raw_fsids, list) and raw_fsids and n_fil > 0:
+                    if len(raw_fsids) == 1:
+                        shared = str(raw_fsids[0] or "").strip()
+                        for idx in range(1, n_fil + 1):
+                            slot_settings_ids[idx] = shared
+                    elif len(raw_fsids) >= n_fil and len(raw_fsids) % n_fil == 0:
+                        stride = len(raw_fsids) // n_fil
+                        for idx in range(1, n_fil + 1):
+                            slot_settings_ids[idx] = str(raw_fsids[(idx - 1) * stride] or "").strip()
             except Exception:
                 pass
 
@@ -3845,8 +3884,8 @@ def assemble_check(
         explicit_translucent = bool(entry.get("translucent")) or (
             "translucent" in str(entry.get("material") or "").lower()
         )
-        # Measure translucent volume fraction across parts so a tiny translucent accent on an
-        # opaque hero figure does not falsely mark the whole figure as a translucent shell.
+        # Measure translucent volume fraction across parts (and per-triangle area fraction for painted
+        # parts) so a tiny painted translucent accent on an opaque hero never marks the hero translucent.
         total_part_vol = 0.0
         translucent_part_vol = 0.0
         translucent_verts: List[Tuple[float, float, float]] = []
@@ -3854,19 +3893,49 @@ def assemble_check(
         for part in posed_parts:
             pv = part["verts"]
             pf = part["faces"]
-            p_slots = set(part.get("tri_slots") or [])
-            p_is_trans = explicit_translucent or any(
-                "translucent" in str(slot_fsids.get(s, "")).lower() for s in p_slots
-            )
+            tri_slots = part.get("tri_slots") or []
+            p_slots = set(tri_slots)
             p_vol = abs(_mesh_signed_volume(pv, pf))
             if p_vol <= 1e-6:
                 p_vol = float(len(pf))
             total_part_vol += p_vol
-            if p_is_trans:
+            if explicit_translucent:
                 translucent_part_vol += p_vol
                 toff = len(translucent_verts)
                 translucent_verts.extend(pv)
                 translucent_faces.extend((a + toff, b + toff, c + toff) for a, b, c in pf)
+            elif len(p_slots) <= 1:
+                p_is_trans = any("translucent" in str(slot_fsids.get(s, "")).lower() for s in p_slots)
+                if p_is_trans:
+                    translucent_part_vol += p_vol
+                    toff = len(translucent_verts)
+                    translucent_verts.extend(pv)
+                    translucent_faces.extend((a + toff, b + toff, c + toff) for a, b, c in pf)
+            else:
+                # Multi-slot painted part: weight volume by translucent triangle surface-area fraction
+                # and keep only translucent triangles for optical raycasting.
+                total_area = 0.0
+                trans_area = 0.0
+                part_trans_faces: List[Tuple[int, int, int]] = []
+                for fi, (a, b, c) in enumerate(pf):
+                    v0, v1, v2 = pv[a], pv[b], pv[c]
+                    e1x, e1y, e1z = v1[0] - v0[0], v1[1] - v0[1], v1[2] - v0[2]
+                    e2x, e2y, e2z = v2[0] - v0[0], v2[1] - v0[1], v2[2] - v0[2]
+                    cx_a = e1y * e2z - e1z * e2y
+                    cy_a = e1z * e2x - e1x * e2z
+                    cz_a = e1x * e2y - e1y * e2x
+                    area = 0.5 * math.sqrt(cx_a * cx_a + cy_a * cy_a + cz_a * cz_a)
+                    total_area += area
+                    slot = tri_slots[fi] if fi < len(tri_slots) else 1
+                    if "translucent" in str(slot_fsids.get(slot, "")).lower():
+                        trans_area += area
+                        part_trans_faces.append((a, b, c))
+                if total_area > 1e-9 and trans_area > 0.0:
+                    translucent_part_vol += p_vol * (trans_area / total_area)
+                if part_trans_faces:
+                    toff = len(translucent_verts)
+                    translucent_verts.extend(pv)
+                    translucent_faces.extend((a + toff, b + toff, c + toff) for a, b, c in part_trans_faces)
         is_translucent = explicit_translucent or (
             total_part_vol > 0.0 and (translucent_part_vol / total_part_vol) >= 0.50
         )

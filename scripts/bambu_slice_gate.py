@@ -375,20 +375,86 @@ def _extract_waste_and_cost(
     }
 
 
-def _input_support_requested(input_3mf: Path) -> bool:
-    """Read enable_support from an input .3mf's Metadata/project_settings.config."""
+def _input_support_requested(input_3mf: Path, plate_index: int = 1) -> bool:
+    """Read enable_support from project settings and per-object/part metadata for the selected plate."""
     if not input_3mf.is_file():
         return False
+
+    def _is_enabled(val: Any) -> bool:
+        if isinstance(val, list):
+            val = val[0] if val else "0"
+        return str(val).strip().lower() in ("1", "true")
+
+    def _is_disabled(val: Any) -> bool:
+        if isinstance(val, list):
+            val = val[0] if val else "0"
+        return str(val).strip().lower() in ("0", "false")
+
     try:
         with zipfile.ZipFile(input_3mf, "r") as zf:
-            if "Metadata/project_settings.config" not in zf.namelist():
-                return False
-            proj = json.loads(zf.read("Metadata/project_settings.config").decode("utf-8"))
-            raw = proj.get("enable_support", "0")
-            if isinstance(raw, list):
-                raw = raw[0] if raw else "0"
-            return str(raw).strip().lower() in ("1", "true")
-    except (zipfile.BadZipFile, OSError, json.JSONDecodeError, UnicodeDecodeError):
+            names = set(zf.namelist())
+            global_enabled = False
+            if "Metadata/project_settings.config" in names:
+                proj = json.loads(zf.read("Metadata/project_settings.config").decode("utf-8"))
+                global_enabled = _is_enabled(proj.get("enable_support", "0"))
+
+            if "Metadata/model_settings.config" not in names:
+                return global_enabled
+
+            ms_root = ET.fromstring(zf.read("Metadata/model_settings.config"))
+            plate_obj_ids: Optional[set] = None
+            plates = ms_root.findall("plate")
+            if plates:
+                chosen_plate = None
+                for pel in plates:
+                    pidx = None
+                    for meta in pel.findall("metadata"):
+                        if meta.attrib.get("key") == "plater_id":
+                            try:
+                                pidx = int(meta.attrib.get("value", ""))
+                            except ValueError:
+                                pidx = None
+                    if pidx == plate_index:
+                        chosen_plate = pel
+                        break
+                if chosen_plate is None and 1 <= plate_index <= len(plates):
+                    chosen_plate = plates[plate_index - 1]
+                if chosen_plate is not None:
+                    ids = set()
+                    for inst in chosen_plate.findall("model_instance"):
+                        for meta in inst.findall("metadata"):
+                            if meta.attrib.get("key") == "object_id" and meta.attrib.get("value"):
+                                ids.add(meta.attrib["value"])
+                    if ids:
+                        plate_obj_ids = ids
+
+            obj_overrides: List[Optional[bool]] = []
+            for obj_el in ms_root.findall("object"):
+                oid = obj_el.attrib.get("id", "")
+                if plate_obj_ids is not None and oid not in plate_obj_ids:
+                    continue
+                obj_val: Optional[bool] = None
+                for meta in obj_el.findall("metadata"):
+                    if meta.attrib.get("key") == "enable_support":
+                        raw = meta.attrib.get("value", "")
+                        if _is_enabled(raw):
+                            obj_val = True
+                        elif _is_disabled(raw):
+                            obj_val = False
+                for part_el in obj_el.findall("part"):
+                    for meta in part_el.findall("metadata"):
+                        if meta.attrib.get("key") == "enable_support" and _is_enabled(meta.attrib.get("value", "")):
+                            return True
+                if obj_val is True:
+                    return True
+                obj_overrides.append(obj_val)
+
+            if global_enabled:
+                if obj_overrides and all(v is False for v in obj_overrides):
+                    return False
+                return True
+            return False
+    except (zipfile.BadZipFile, OSError, json.JSONDecodeError, UnicodeDecodeError, ET.ParseError):
         return False
 
 
@@ -1025,7 +1091,7 @@ def run_slice_gate(
         plate_objects = []
         waste_and_cost = _extract_waste_and_cost(Path(""), plate_index=resolved_plate, total_weight_g=None)
 
-    support_requested = _input_support_requested(input_path)
+    support_requested = _input_support_requested(input_path, plate_index=resolved_plate)
     support_evidence = waste_and_cost.get("support_evidence", "unavailable")
     support_present = waste_and_cost.get("support_toolpaths_present")
     support_g = waste_and_cost.get("support_g")

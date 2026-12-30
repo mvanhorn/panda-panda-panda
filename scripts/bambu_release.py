@@ -243,28 +243,41 @@ def _archive(run, plate, sliced, preview, status):
     cost = gate._extract_waste_and_cost(sliced, 1, metrics['weight_g'], required_g)
     if not cost['cost_available']:
         cost['cost_source'] = 'unknown'
-    small_parts = []
-    try:
-        scene = cad_preview._load_scene(sliced)
-        for i, obj in enumerate(scene.get("objects") or []):
-            verts = [v for p in (obj.get("parts") or []) for v in (p.get("verts") or [])]
-            if not verts:
-                continue
-            xs = [float(v[0]) for v in verts]
-            ys = [float(v[1]) for v in verts]
-            zs = [float(v[2]) for v in verts]
-            size_mm = (max(xs) - min(xs), max(ys) - min(ys), max(zs) - min(zs))
-            if cad_preview.is_tiny_loose_part(size_mm):
-                small_parts.append({
-                    "name": str(obj.get("name") or f"object_{i + 1}"),
-                    "size_mm": [round(v, 2) for v in size_mm],
-                })
-    except Exception:
-        small_parts = []
+    small_parts = None
+    small_parts_checked = False
+    geom_candidates = [sliced]
+    packed_rel = plate.get("packed")
+    if packed_rel and run.get("directory"):
+        packed_path = (Path(run["directory"]).resolve() / packed_rel)
+        if packed_path.is_file():
+            geom_candidates.append(packed_path)
+    for geom_src in geom_candidates:
+        try:
+            scene = cad_preview._load_scene(geom_src)
+            found_small = []
+            for i, obj in enumerate(scene.get("objects") or []):
+                verts = [v for p in (obj.get("parts") or []) for v in (p.get("verts") or [])]
+                if not verts:
+                    continue
+                xs = [float(v[0]) for v in verts]
+                ys = [float(v[1]) for v in verts]
+                zs = [float(v[2]) for v in verts]
+                size_mm = (max(xs) - min(xs), max(ys) - min(ys), max(zs) - min(zs))
+                if cad_preview.is_tiny_loose_part(size_mm):
+                    found_small.append({
+                        "name": str(obj.get("name") or f"object_{i + 1}"),
+                        "size_mm": [round(v, 2) for v in size_mm],
+                    })
+            small_parts = found_small
+            small_parts_checked = True
+            break
+        except Exception:
+            continue
     return dict(metrics, instances=names, sliced=str(sliced), sliced_sha256=gate.sha256_file(sliced), preview=str(preview),
                 preview_sha256=gate.sha256_file(preview), pauses_mm=pauses, slot_map=rows, waste_and_cost=cost,
                 supports=settings.get('enable_support'), brim_type=settings.get('brim_type'),
-                brim_width=settings.get('brim_width'), small_parts=small_parts)
+                brim_width=settings.get('brim_width'), small_parts=small_parts,
+                small_parts_checked=small_parts_checked)
 
 
 def check_final_plate(attempt_id, path):

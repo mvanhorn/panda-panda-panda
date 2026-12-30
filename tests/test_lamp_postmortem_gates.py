@@ -348,6 +348,48 @@ def test_translucent_occlusion_multi_plate_and_open_window_exemptions(tmp_path: 
     assert res_exact4["verdict"] == "FAIL"
     assert any(f["rule"] == "translucent_occlusion" for f in res_exact4["findings"])
 
+    # Greptile P1 #1 & #2 regressions:
+    # (a) Shared single-entry translucent filament_settings_id across 4 colors still marks shell translucent
+    shared_trans_3mf = tmp_path / "shared_trans_shell.3mf"
+    with zipfile.ZipFile(plate_exact4, "r") as zin, zipfile.ZipFile(shared_trans_3mf, "w", zipfile.ZIP_DEFLATED) as zout:
+        for item in zin.infolist():
+            data = zin.read(item.filename)
+            if item.filename == "Metadata/project_settings.config":
+                cfg = json.loads(data.decode("utf-8"))
+                cfg["filament_settings_id"] = ["Bambu PLA Translucent @BBL P2S 0.4 nozzle"]
+                data = json.dumps(cfg).encode("utf-8")
+            zout.writestr(item, data)
+
+    # (b) Opaque hero with a tiny PAINTED translucent triangle (single part, has_paint=True) stays opaque hero!
+    painted_hero_3mf = tmp_path / "painted_hero.3mf"
+    with zipfile.ZipFile(plate_b, "r") as zin, zipfile.ZipFile(painted_hero_3mf, "w", zipfile.ZIP_DEFLATED) as zout:
+        for item in zin.infolist():
+            data = zin.read(item.filename)
+            if item.filename == "Metadata/project_settings.config":
+                cfg = json.loads(data.decode("utf-8"))
+                cfg["filament_settings_id"] = [
+                    "Bambu PLA Glow @BBL P2S",
+                    "Bambu PLA Translucent @BBL P2S 0.4 nozzle",
+                    "Bambu PLA Basic @BBL P2S",
+                    "Bambu PLA Basic @BBL P2S",
+                ]
+                data = json.dumps(cfg).encode("utf-8")
+            elif item.filename.startswith("3D/Objects/") and item.filename.endswith(".model"):
+                text = data.decode("utf-8")
+                # Paint just 1 triangle with slot 2 (paint_color="8", translucent)
+                text = text.replace("<triangle ", '<triangle paint_color="8" ', 1)
+                data = text.encode("utf-8")
+            zout.writestr(item, data)
+    res_painted = bambu_cad_preview.assemble_check(
+        shared_trans_3mf,
+        poses_exact4_path,
+        additional_plates=[painted_hero_3mf],
+        render_png=False,
+        receipt_path=tmp_path / "asm_painted.json",
+    )
+    assert res_painted["verdict"] == "FAIL"
+    assert any(f["rule"] == "translucent_occlusion" for f in res_painted["findings"])
+
 
 # ---------- 3. Tiny Loose Part & Guide small_parts_keep ----------
 
@@ -403,6 +445,21 @@ def test_tiny_loose_part_orientation_independent_and_guide_chronology(tmp_path: 
         },
     )
     assert [s["kind"] for s in plate_steps[:3]] == ["pause_insert", "small_parts_keep", "disconnect_supports"]
+
+    # Missing geometry (small_parts=None, small_parts_checked=False) emits visual-check step instead of silently omitting
+    unchecked_steps = bambu_guide._plate_steps(
+        {"plates": [{"instance_ids": ["p1"]}], "settings": {}},
+        {
+            "pauses_mm": [],
+            "inserts": [],
+            "small_parts": None,
+            "small_parts_checked": False,
+            "supports": "0",
+            "brim_type": "no_brim",
+            "instance_ids": ["p1"],
+        },
+    )
+    assert any(s["kind"] == "small_parts_keep" and "unavailable" in s["do"].lower() for s in unchecked_steps)
 
 
 # ---------- 4. Fragile Swap Band Gate ----------
@@ -466,6 +523,31 @@ def test_fragile_swap_band_warns_on_tiny_accent_with_thin_limbs_and_passes_monoc
     )
     rcpt_disjoint = bambu_cad_preview.inspect_cad(plate_disjoint, render_png=False, receipt_path=tmp_path / "disjoint_rcpt.json")
     assert not any(f["rule"] == "fragile_swap_band" for f in rcpt_disjoint["findings"])
+
+    # Combining bottom (Z=1..3) and top (Z=41..43) accents into ONE disconnected STL must ALSO not synthesize a middle band!
+    combined_disjoint = (
+        m3d.Manifold.cube((3.0, 2.0, 2.0), center=False).translate((-1.5, -14.5, 1.0))
+        + m3d.Manifold.cube((3.0, 2.0, 2.0), center=False).translate((-1.5, -12.5, 41.0))
+    )
+    stl_combined_disjoint = _write_stl(combined_disjoint, tmp_path / "acc_combined_disjoint.stl")
+    plate_combined_disjoint = _pack_plate(
+        tmp_path,
+        "combined_disjoint_accents",
+        [
+            {
+                "name": "Figure_Combined_Disjoint",
+                "extruder": 1,
+                "parts": [
+                    {"name": "body", "source": str(stl_body), "extruder": 1},
+                    {"name": "dots_combined", "source": str(stl_combined_disjoint), "extruder": 2},
+                ],
+            }
+        ],
+    )
+    rcpt_comb_disjoint = bambu_cad_preview.inspect_cad(
+        plate_combined_disjoint, render_png=False, receipt_path=tmp_path / "comb_disjoint_rcpt.json"
+    )
+    assert not any(f["rule"] == "fragile_swap_band" for f in rcpt_comb_disjoint["findings"])
 
 
 # ---------- 5. Slice Gate G-code Support Toolpath Evidence ----------
@@ -595,3 +677,15 @@ def test_slice_gate_support_toolpath_detection_feature_type_zero_and_unavailable
     assert report["slice_summary"]["support_toolpaths_present"] is False
     assert report["slice_summary"]["support_g"] == 0.0
     assert any("0 g of support toolpaths" in a for a in report["advisories"])
+
+    # 5. Per-object enable_support=1 in Metadata/model_settings.config when global enable_support=0 is detected!
+    obj_sup_3mf = _make_fake_gcode_3mf(tmp_path / "obj_sup.3mf", None, enable_support="0")
+    with zipfile.ZipFile(obj_sup_3mf, "a") as zf:
+        zf.writestr(
+            "Metadata/model_settings.config",
+            "<config>"
+            '<object id="100"><metadata key="enable_support" value="1"/></object>'
+            '<plate><metadata key="plater_id" value="1"/><model_instance><metadata key="object_id" value="100"/></model_instance></plate>'
+            "</config>",
+        )
+    assert bambu_slice_gate._input_support_requested(obj_sup_3mf, plate_index=1) is True
