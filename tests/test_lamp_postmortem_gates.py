@@ -390,6 +390,40 @@ def test_translucent_occlusion_multi_plate_and_open_window_exemptions(tmp_path: 
     assert res_painted["verdict"] == "FAIL"
     assert any(f["rule"] == "translucent_occlusion" for f in res_painted["findings"])
 
+    # (c) Opaque enclosing box with ONLY the front panel translucent (< 50% total volume/area) still triggers translucent_occlusion!
+    opaque_box_body = (
+        m3d.Manifold.cube((32.0, 32.0, 60.0), center=True).translate((0.0, 0.0, 40.0))
+        - m3d.Manifold.cube((28.0, 28.0, 62.0), center=True).translate((0.0, 0.0, 40.0))
+        - m3d.Manifold.cube((28.0, 10.0, 56.0), center=True).translate((0.0, -15.0, 40.0))
+    )
+    front_pane_only = m3d.Manifold.cube((28.0, 2.0, 56.0), center=True).translate((0.0, -15.0, 40.0))
+    stl_opaque_box = _write_stl(opaque_box_body, tmp_path / "opaque_box.stl")
+    stl_front_pane = _write_stl(front_pane_only, tmp_path / "front_pane.stl")
+    plate_front_only = _pack_plate(
+        tmp_path,
+        "plate_front_only",
+        [
+            {
+                "name": "Exact4_Shell",
+                "extruder": 2,
+                "parts": [
+                    {"name": "opaque_sides_back", "source": str(stl_opaque_box), "extruder": 2},
+                    {"name": "translucent_front_window", "source": str(stl_front_pane), "extruder": 1},
+                ],
+            }
+        ],
+        slot_materials={"1": "pla-translucent", "2": "pla"},
+    )
+    res_front_only = bambu_cad_preview.assemble_check(
+        plate_front_only,
+        poses_exact4_path,
+        additional_plates=[plate_hero_mixed],
+        render_png=False,
+        receipt_path=tmp_path / "asm_front_only.json",
+    )
+    assert res_front_only["verdict"] == "FAIL"
+    assert any(f["rule"] == "translucent_occlusion" for f in res_front_only["findings"])
+
 
 # ---------- 3. Tiny Loose Part & Guide small_parts_keep ----------
 

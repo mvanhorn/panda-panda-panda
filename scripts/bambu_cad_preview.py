@@ -4064,7 +4064,7 @@ def assemble_check(
     forbid_translucent = bool(poses_cfg.get("forbid_translucent_enclosure", False))
     translucent_occlusions: List[Dict[str, Any]] = []
     for shell in posed_instances:
-        if not shell.get("translucent"):
+        if not shell.get("translucent_faces"):
             continue
         smin, smax = shell["bbox_min"], shell["bbox_max"]
         shell_sx = smax[0] - smin[0]
@@ -4072,8 +4072,8 @@ def assemble_check(
         shell_sz = smax[2] - smin[2]
         if shell_sx < 25.0 or shell_sy < 25.0 or shell_sz < 20.0:
             continue
-        shell_verts = shell.get("translucent_verts") or shell["verts"]
-        shell_faces = shell.get("translucent_faces") or shell["faces"]
+        shell_verts = shell["translucent_verts"]
+        shell_faces = shell["translucent_faces"]
         for hero in posed_instances:
             if hero["instance_id"] == shell["instance_id"] or hero.get("translucent"):
                 continue
