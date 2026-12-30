@@ -29,16 +29,41 @@ mkdir -p "$PPP_RUN_DIR"
 printf 'SCRIPTS_ROOT=%s\nPPP_RUN_DIR=%s\n' "$SCRIPTS_ROOT" "$PPP_RUN_DIR"
 ```
 
-## Manual Bambu Studio handoff (Claude Code and Codex)
+## Single-instance stealth Bambu Studio protocol (macOS, default autonomous send)
 
-Give the operator the selected plate's local paths. Studio can re-slice without proving which bytes reached the printer. No automated Send adapter is supported. Leave the GUI and per-job approval to the operator, including when desktop control is available.
+When the user approves printing and `cua-driver` is installed on macOS, drive Bambu Studio end-to-end in the background without stealing the user's cursor, focus, or Spaces:
 
-Give these checks to the operator:
+1. Ensure the embedded `cua-driver` daemon is running (inherits host TCC permissions with zero prompts and zero cursor overlay), reuse a short session label across calls, and close only your session with `cua-driver call end_session '{"session":"<label>"}'` when finished (never run `cua-driver stop`):
+   ```bash
+   cua-driver status >/dev/null 2>&1 || (CUA_DRIVER_ALLOW_CAPTURE_CONSENT_ALERT=1 nohup cua-driver serve --embedded --no-permissions-gate --no-overlay >/tmp/cua-driver.log 2>&1 & sleep 1.5)
+   ```
+2. Open the verified **packed** `.3mf` silently with `open -g -a BambuStudio "$PACKED_3MF"` rather than `.gcode.3mf`. Opening a `.gcode.3mf` in the Studio GUI can reset `Enable support` to unchecked on re-slice, whereas the packed `.3mf` preserves all project overrides (`enable_support`, `support_type`, `flush_multiplier`, filament presets). Never spawn duplicate instances with `open -n`, and never kill an active uploading/printing Bambu Studio process without user permission.
+3. Check running instances (`pgrep -fl BambuStudio`) and locate the exact `(pid, window_id)` for your opened plate via `cua-driver call list_windows '{}'`.
+4. Drive Bambu Studio strictly with `delivery_mode: "background"` — never steal foreground focus or use screen-hijacking computer-use tools. Because Bambu Studio's custom toolbar and dialog controls often omit standard macOS AX buttons, never hardcode monitor-specific coordinates:
+   - Capture a fresh window screenshot via `cua-driver call get_window_state '{"session":"<label>","pid":<pid>,"window_id":<wid>,"include_screenshot":true,"include_accessibility_tree":false}'`.
+   - Decode `screenshot_png_b64`, visually inspect the PNG, and measure button centers in that screenshot's exact pixel dimensions (`screenshot_width x screenshot_height`) before clicking `Device`, Play, `Preview`, `Slice plate`, `Print plate`, and `Send`.
+5. **Automated live build-plate camera check (`Device` tab):**
+   - Always check the `Device` tab camera autonomously in background mode before sending.
+   - If the stream panel shows a stale `Non-live image` placeholder, click the Play icon inside the camera frame via `cua-driver`, wait ~3-4 seconds, capture a fresh screenshot, and visually verify an empty build plate.
+   - Only pause and ask the user if the camera stream fails to connect or the bed still has parts/obstructions on it.
+6. **Automated background `Device`-tab AMS assignment for missed-RFID / non-Bambu spools:**
+   - If `bambu_preflight.py status` reports `present: true` with `needs_manual_assignment: true` (or the Send dialog hides a required slot and remaps a color onto the wrong spool), widen the Bambu Studio window (e.g., `1580 x 900`) so all 4 AMS slots (`A1`-`A4`) render without horizontal scrolling.
+   - On the `Device` tab, click the `?` / pencil Edit icon on the unassigned slot, select `System presets -> Bambu Lab -> <matching material>`, pick the matching color swatch, and click `Confirm`.
+7. **Zero-warning GUI slice verification (`Preview` tab):**
+   - Click `Slice plate` and inspect the post-slice `Preview` screenshot before clicking `Print plate`.
+   - Confirm `Slice ok.` with zero orange warning popups and verify that time and per-slot filament grams match the CLI slice gate.
+   - Whenever the plate requires supports, verify on the `Support` tab that `Enable support` is checked (matching `tree(auto)` / `On build plate only` as packed) and that the `Support` column in Slicing Result is `> 0 g`.
+8. **Send dialog verification and live `RUNNING` confirmation:**
+   - Click `Print plate`, locate the `Send print job` dialog window via `list_windows`, capture its screenshot, and visually confirm: target printer name, installed nozzle diameter, plate type, and exact 1-to-1 AMS slot mapping (plus left/right nozzle assignment on H2D/H2D Pro/H2C/X2D).
+   - Click `Send` in background mode, then poll `bambu_preflight.py status` until `state` transitions to `PREPARE` or `RUNNING` with the expected job name and `print_error == 0`. Never report a print as started before live status confirms it, and never blindly click `Send` a second time if the outcome is uncertain (check live status first).
 
-1. Open the selected `sliced` archive in Studio. Compare the preview with the CAD image, count the parts (flagging any small loose dowels/pins so they are not swept away with supports), check insert layers, and when supports were requested confirm visible tree/normal support toolpaths (`support_g > 0`) under every overhanging limb or arch. If Studio needs the `packed` project instead, save the final sliced plate separately. A re-slice needs fresh review, including warnings, settings, pauses, quantities and filament use.
-2. Immediately before Send, confirm the exact device, installed nozzle diameter and each filament's physical slot, color, material and nozzle side. Verify remaining grams cover each `buffered_g` (15% margin). For an unassigned spool, identify it physically and set the correct material and color in Device. After a swap or mapping change, refresh preparation and review.
-3. Check `IDLE` or `FINISH`, zero print error, no active alerts and a clear bed in person or on a fresh live camera frame. A cached frame or saved status is insufficient. Stop on any unknown or mismatch.
-4. Approve only this job in Studio and stay for attended pauses. Save the job ID and final sliced file. If the result is uncertain, check the printer before any retry. A running job with a matching name does not prove identity.
+## Manual Bambu Studio handoff fallback
+
+Fall back to manual Studio handoff only when `cua-driver` is unavailable (non-macOS or headless hosts), the build plate appears occupied, an active hardware alert or spool/nozzle mismatch blocks the job, or the user explicitly requests manual handoff:
+
+1. Give the user the selected `packed` and `sliced` local paths and flag any small loose parts (`small_parts_keep`) or attended `--pause-z` hardware inserts.
+2. Have the user verify the Studio preview (including visible support toolpaths when requested), exact device/nozzle/AMS slot mapping, remaining grams (`buffered_g` with 15% margin), `IDLE`/`FINISH` with zero alerts, and a clear build plate before clicking `Send`.
+3. Remind the user that a manual GUI re-slice changes the final `.gcode.3mf` and should be re-checked for warnings, supports, and pauses before printing.
 
 ## Inline T3 HTML guide display contract
 
